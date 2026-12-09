@@ -3,7 +3,7 @@
 //! Ported faithfully from `crates/server/src/udp.rs` for 100% wire-protocol compatibility
 //! with `tide-bot` and `crates/bridge`.
 
-use crate::proto::{for_each_frame, parse_client, CMsg, S_STATE, STATE_RECORD};
+use crate::proto::{for_each_frame, parse_client, CMsg, S_BOBBERS, S_STATE, S_TICK_END, STATE_RECORD};
 use crate::udp_wire::*;
 use mio::net::UdpSocket as MioUdp;
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -286,9 +286,9 @@ impl IoCore {
     fn close(&mut self, addr: SocketAddr, say_bye: bool, reply: &mut impl FnMut(SocketAddr, &[u8])) {
         if let Some(l) = self.sessions.remove(&addr) {
             if say_bye {
-                let mut d = Vec::with_capacity(5);
-                d.push(K_BYE);
-                d.extend_from_slice(&l.s.id.to_le_bytes());
+                let mut d = [0u8; 5];
+                d[0] = K_BYE;
+                d[1..5].copy_from_slice(&l.s.id.to_le_bytes());
                 reply(addr, &d);
             }
             l.s.kill.store(true, Ordering::Relaxed);
@@ -297,7 +297,12 @@ impl IoCore {
         }
     }
 
-    fn on_datagram(&mut self, d: &[u8], addr: SocketAddr, reply: &mut impl FnMut(SocketAddr, &[u8])) {
+    fn on_datagram(
+        &mut self,
+        d: &[u8],
+        addr: SocketAddr,
+        reply: &mut impl FnMut(SocketAddr, &[u8]),
+    ) {
         if d.is_empty() {
             return;
         }
@@ -305,10 +310,10 @@ impl IoCore {
         match d[0] {
             K_HELLO if d.len() >= HELLO_MIN => {
                 let nonce = u64at(1);
-                let mut r = Vec::with_capacity(17);
-                r.push(K_CHALLENGE);
-                r.extend_from_slice(&nonce.to_le_bytes());
-                r.extend_from_slice(&self.cookie(addr, nonce, self.epoch()).to_le_bytes());
+                let mut r = [0u8; 17];
+                r[0] = K_CHALLENGE;
+                r[1..9].copy_from_slice(&nonce.to_le_bytes());
+                r[9..17].copy_from_slice(&self.cookie(addr, nonce, self.epoch()).to_le_bytes());
                 reply(addr, &r);
             }
             K_CONNECT if d.len() >= 17 => {
@@ -321,10 +326,10 @@ impl IoCore {
                 }
                 if let Some(l) = self.sessions.get(&addr) {
                     if l.nonce == nonce {
-                        let mut r = Vec::with_capacity(13);
-                        r.push(K_ACCEPT);
-                        r.extend_from_slice(&nonce.to_le_bytes());
-                        r.extend_from_slice(&l.s.id.to_le_bytes());
+                        let mut r = [0u8; 13];
+                        r[0] = K_ACCEPT;
+                        r[1..9].copy_from_slice(&nonce.to_le_bytes());
+                        r[9..13].copy_from_slice(&l.s.id.to_le_bytes());
                         reply(addr, &r);
                         return;
                     }
@@ -356,18 +361,21 @@ impl IoCore {
                 );
                 self.stats.accepted.fetch_add(1, Ordering::Relaxed);
                 self.inbox.push(NetEv::Open { conn, session: s });
-                let mut r = Vec::with_capacity(13);
-                r.push(K_ACCEPT);
-                r.extend_from_slice(&nonce.to_le_bytes());
-                r.extend_from_slice(&id.to_le_bytes());
+                let mut r = [0u8; 13];
+                r[0] = K_ACCEPT;
+                r[1..9].copy_from_slice(&nonce.to_le_bytes());
+                r[9..13].copy_from_slice(&id.to_le_bytes());
                 reply(addr, &r);
             }
             K_DATA => {
-                let Some(data) = parse_data(d) else { return };
+                let mut rel = Vec::new();
+                let Some((hdr, _)) = parse_data_into(d, &mut rel) else {
+                    return;
+                };
                 let Some(l) = self.sessions.get_mut(&addr) else {
                     return;
                 };
-                if data.session != l.s.id {
+                if hdr.session != l.s.id {
                     return;
                 }
                 l.last_rx = Instant::now();
@@ -377,11 +385,11 @@ impl IoCore {
                 let mut count = 0u32;
                 {
                     let mut st = l.s.st.lock().unwrap();
-                    while st.out.front().is_some_and(|m| m.seq < data.ack) {
+                    while st.out.front().is_some_and(|m| m.seq < hdr.ack) {
                         let m = st.out.pop_front().unwrap();
                         st.out_bytes -= m.body.bytes().len();
                     }
-                    for (seq, body) in data.rel {
+                    for (seq, body) in rel {
                         if seq < st.recv_next {
                             continue;
                         }
@@ -443,8 +451,19 @@ impl IoThread {
 
     fn run(mut self, mut poll: Poll) {
         let mut events = Events::with_capacity(64);
-        let mut buf = vec![0u8; 65536];
+        let mut dead: Vec<SocketAddr> = Vec::with_capacity(64);
         let mut last_sweep = Instant::now();
+        #[cfg(target_os = "linux")]
+        let mut rx_bufs = vec![[0u8; 2048]; 64];
+        #[cfg(target_os = "linux")]
+        let mut rx_addrs: [libc::sockaddr_storage; 64] = unsafe { std::mem::zeroed() };
+        #[cfg(target_os = "linux")]
+        let mut rx_iovs: [libc::iovec; 64] = unsafe { std::mem::zeroed() };
+        #[cfg(target_os = "linux")]
+        let mut rx_msgs: [libc::mmsghdr; 64] = unsafe { std::mem::zeroed() };
+        #[cfg(not(target_os = "linux"))]
+        let mut buf = vec![0u8; 65536];
+
         let sock = &self.sock;
         loop {
             let _ = poll.poll(&mut events, Some(Duration::from_millis(20)));
@@ -457,6 +476,77 @@ impl IoThread {
             let mut reply = |addr: SocketAddr, d: &[u8]| {
                 let _ = sock.send_to(d, addr);
             };
+            #[cfg(target_os = "linux")]
+            {
+                use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+                use std::os::fd::AsRawFd;
+                let fd = sock.as_raw_fd();
+                loop {
+                    for i in 0..64 {
+                        rx_iovs[i].iov_base = rx_bufs[i].as_mut_ptr() as *mut _;
+                        rx_iovs[i].iov_len = rx_bufs[i].len();
+                        rx_msgs[i].msg_hdr.msg_name = &mut rx_addrs[i] as *mut _ as *mut _;
+                        rx_msgs[i].msg_hdr.msg_namelen =
+                            std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                        rx_msgs[i].msg_hdr.msg_iov = &mut rx_iovs[i];
+                        rx_msgs[i].msg_hdr.msg_iovlen = 1;
+                        rx_msgs[i].msg_hdr.msg_control = std::ptr::null_mut();
+                        rx_msgs[i].msg_hdr.msg_controllen = 0;
+                        rx_msgs[i].msg_hdr.msg_flags = 0;
+                        rx_msgs[i].msg_len = 0;
+                    }
+                    let n = unsafe {
+                        libc::recvmmsg(
+                            fd,
+                            rx_msgs.as_mut_ptr(),
+                            64,
+                            libc::MSG_DONTWAIT,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if n <= 0 {
+                        let err = std::io::Error::last_os_error().kind();
+                        if err == ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    let mut total_in = 0u64;
+                    for i in 0..n as usize {
+                        let len = rx_msgs[i].msg_len as usize;
+                        total_in += len as u64;
+                        let addr = unsafe {
+                            match rx_addrs[i].ss_family as libc::c_int {
+                                libc::AF_INET => {
+                                    let a = &*(&rx_addrs[i] as *const _ as *const libc::sockaddr_in);
+                                    SocketAddr::new(
+                                        IpAddr::V4(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr))),
+                                        u16::from_be(a.sin_port),
+                                    )
+                                }
+                                libc::AF_INET6 => {
+                                    let a =
+                                        &*(&rx_addrs[i] as *const _ as *const libc::sockaddr_in6);
+                                    SocketAddr::new(
+                                        IpAddr::V6(Ipv6Addr::from(a.sin6_addr.s6_addr)),
+                                        u16::from_be(a.sin6_port),
+                                    )
+                                }
+                                _ => continue,
+                            }
+                        };
+                        self.core.on_datagram(&rx_bufs[i][..len], addr, &mut reply);
+                    }
+                    self.core
+                        .stats
+                        .bytes_in
+                        .fetch_add(total_in, Ordering::Relaxed);
+                    if (n as usize) < 64 {
+                        break;
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
             loop {
                 match sock.recv_from(&mut buf) {
                     Ok((n, addr)) => {
@@ -474,16 +564,13 @@ impl IoThread {
             let now = Instant::now();
             if now - last_sweep >= Duration::from_millis(50) {
                 last_sweep = now;
-                let dead: Vec<SocketAddr> = self
-                    .core
-                    .sessions
-                    .iter()
-                    .filter(|(_, l)| {
-                        l.s.kill.load(Ordering::Relaxed) || now - l.last_rx > IDLE_TIMEOUT
-                    })
-                    .map(|(a, _)| *a)
-                    .collect();
-                for a in dead {
+                dead.clear();
+                for (&a, l) in &self.core.sessions {
+                    if l.s.kill.load(Ordering::Relaxed) || now - l.last_rx > IDLE_TIMEOUT {
+                        dead.push(a);
+                    }
+                }
+                for &a in &dead {
                     self.core.close(a, true, &mut reply);
                 }
             }
@@ -533,7 +620,7 @@ struct Tx {
     pool: Vec<Vec<u8>>,
 }
 
-const BATCH: usize = 32;
+const BATCH: usize = 64;
 const MAX_SEGS: usize = 40;
 
 impl Tx {
@@ -554,7 +641,7 @@ impl Tx {
 
     fn push(&mut self, sock: usize, out: Out, stats: &NetStats) {
         if self.queues.len() <= sock {
-            self.queues.resize_with(sock + 1, Vec::new);
+            self.queues.resize_with(sock + 1, || Vec::with_capacity(BATCH));
         }
         self.queues[sock].push(out);
         if self.queues[sock].len() >= BATCH {
@@ -602,72 +689,81 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     use std::os::fd::AsRawFd;
     const SOL_UDP: libc::c_int = 17;
     const UDP_SEGMENT: libc::c_int = 103;
-    let n = q.len();
-    let mut addrs: Vec<libc::sockaddr_in> = Vec::with_capacity(n);
-    let mut iovs: Vec<libc::iovec> = Vec::with_capacity(n);
-    let mut cmsgs: Vec<[u64; 4]> = vec![[0u64; 4]; n];
-    let mut msgs: Vec<libc::mmsghdr> = Vec::with_capacity(n);
-    let mut segs = Vec::with_capacity(n);
-    for o in q {
-        let SocketAddr::V4(v4) = o.addr else { continue };
-        addrs.push(libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: v4.port().to_be(),
-            sin_addr: libc::in_addr {
-                s_addr: u32::from_ne_bytes(v4.ip().octets()),
-            },
-            sin_zero: [0; 8],
-        });
-        iovs.push(libc::iovec {
-            iov_base: o.buf.as_ptr() as *mut _,
-            iov_len: o.buf.len(),
-        });
-        segs.push(o.segs);
-    }
-    for i in 0..iovs.len() {
-        let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
-        h.msg_name = &mut addrs[i] as *mut _ as *mut _;
-        h.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        h.msg_iov = &mut iovs[i];
-        h.msg_iovlen = 1;
-        if segs[i] > 1 {
-            unsafe {
-                h.msg_control = cmsgs[i].as_mut_ptr() as *mut _;
-                h.msg_controllen = libc::CMSG_SPACE(2) as _;
-                let c = libc::CMSG_FIRSTHDR(&h);
-                (*c).cmsg_level = SOL_UDP;
-                (*c).cmsg_type = UDP_SEGMENT;
-                (*c).cmsg_len = libc::CMSG_LEN(2) as _;
-                std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16, DGRAM_MAX as u16);
+    let fd = sock.as_raw_fd();
+    let (mut total_dropped, mut total_bytes) = (0usize, 0usize);
+
+    let mut addrs: [libc::sockaddr_in; BATCH] = unsafe { std::mem::zeroed() };
+    let mut iovs: [libc::iovec; BATCH] = unsafe { std::mem::zeroed() };
+    let mut cmsgs: [[u64; 4]; BATCH] = [[0u64; 4]; BATCH];
+    let mut msgs: [libc::mmsghdr; BATCH] = unsafe { std::mem::zeroed() };
+    let mut segs: [usize; BATCH] = [0; BATCH];
+
+    for chunk in q.chunks(BATCH) {
+        let mut count = 0usize;
+        for o in chunk {
+            let SocketAddr::V4(v4) = o.addr else { continue };
+            addrs[count] = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: v4.port().to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                },
+                sin_zero: [0; 8],
+            };
+            iovs[count] = libc::iovec {
+                iov_base: o.buf.as_ptr() as *mut _,
+                iov_len: o.buf.len(),
+            };
+            segs[count] = o.segs;
+            count += 1;
+        }
+        for i in 0..count {
+            let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
+            h.msg_name = &mut addrs[i] as *mut _ as *mut _;
+            h.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            h.msg_iov = &mut iovs[i];
+            h.msg_iovlen = 1;
+            if segs[i] > 1 {
+                cmsgs[i] = [0u64; 4];
+                unsafe {
+                    h.msg_control = cmsgs[i].as_mut_ptr() as *mut _;
+                    h.msg_controllen = libc::CMSG_SPACE(2) as _;
+                    let c = libc::CMSG_FIRSTHDR(&h);
+                    (*c).cmsg_level = SOL_UDP;
+                    (*c).cmsg_type = UDP_SEGMENT;
+                    (*c).cmsg_len = libc::CMSG_LEN(2) as _;
+                    std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut u16, DGRAM_MAX as u16);
+                }
             }
+            msgs[i] = libc::mmsghdr {
+                msg_hdr: h,
+                msg_len: 0,
+            };
         }
-        msgs.push(libc::mmsghdr {
-            msg_hdr: h,
-            msg_len: 0,
-        });
-    }
-    let (mut done, mut bytes) = (0usize, 0usize);
-    while done < msgs.len() {
-        let r = unsafe {
-            libc::sendmmsg(
-                sock.as_raw_fd(),
-                msgs[done..].as_mut_ptr(),
-                (msgs.len() - done) as u32,
-                0,
-            )
-        };
-        if r <= 0 {
-            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-                continue;
+        let mut done = 0usize;
+        while done < count {
+            let r = unsafe {
+                libc::sendmmsg(
+                    fd,
+                    msgs[done..].as_mut_ptr(),
+                    (count - done) as u32,
+                    0,
+                )
+            };
+            if r <= 0 {
+                if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
             }
-            break;
+            for m in &msgs[done..done + r as usize] {
+                total_bytes += m.msg_len as usize;
+            }
+            done += r as usize;
         }
-        for m in &msgs[done..done + r as usize] {
-            bytes += m.msg_len as usize;
-        }
-        done += r as usize;
+        total_dropped += segs[done..count].iter().sum::<usize>();
     }
-    (segs[done..].iter().sum(), bytes)
+    (total_dropped, total_bytes)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -716,10 +812,12 @@ impl Packer {
         self.segs += 1;
     }
 
+    #[inline]
     fn room(&self) -> usize {
         DGRAM_MAX - (self.buf.len() - self.start)
     }
 
+    #[inline]
     fn has_content(&self) -> bool {
         self.buf.len() - self.start > DATA_HDR
     }
@@ -738,7 +836,97 @@ impl Packer {
         self.n += 1;
     }
 
+    /// Write `S_STATE` frames directly from `sends` + `recs` without intermediate buffering.
+    pub(crate) fn write_state_direct(
+        &mut self,
+        tick: u32,
+        sends: &[u32],
+        recs: &[[u8; STATE_RECORD]],
+    ) {
+        const STATE_HDR: usize = 3 + 4 + 2;
+        if sends.is_empty() {
+            return;
+        }
+        let tick_b = tick.to_le_bytes();
+        let mut pos = 0usize;
+        while pos < sends.len() {
+            let fit = self.room().saturating_sub(STATE_HDR) / STATE_RECORD;
+            if fit == 0 {
+                self.next();
+                continue;
+            }
+            let k = fit.min(sends.len() - pos);
+            let body = 1 + 4 + 2 + k * STATE_RECORD;
+            self.buf.extend_from_slice(&(body as u16).to_le_bytes());
+            self.buf.push(S_STATE);
+            self.buf.extend_from_slice(&tick_b);
+            self.buf.extend_from_slice(&(k as u16).to_le_bytes());
+            for &q in &sends[pos..pos + k] {
+                self.buf.extend_from_slice(&recs[q as usize]);
+            }
+            pos += k;
+        }
+    }
+
+    /// Write `S_BOBBERS` frames directly without intermediate buffering.
+    pub(crate) fn write_bobbers_direct(&mut self, tick: u32, bobs: &[(u32, (i8, i8))]) {
+        const BOB_HDR: usize = 3 + 4 + 2;
+        const BOB_REC: usize = 6;
+        if bobs.is_empty() {
+            return;
+        }
+        let tick_b = tick.to_le_bytes();
+        let mut pos = 0usize;
+        while pos < bobs.len() {
+            let fit = (self.room().saturating_sub(BOB_HDR) / BOB_REC).min(200);
+            if fit == 0 {
+                self.next();
+                continue;
+            }
+            let k = fit.min(bobs.len() - pos);
+            let body = 1 + 4 + 2 + k * BOB_REC;
+            self.buf.extend_from_slice(&(body as u16).to_le_bytes());
+            self.buf.push(S_BOBBERS);
+            self.buf.extend_from_slice(&tick_b);
+            self.buf.extend_from_slice(&(k as u16).to_le_bytes());
+            for &(id, (bx, by)) in &bobs[pos..pos + k] {
+                self.buf.extend_from_slice(&id.to_le_bytes());
+                self.buf.push(bx as u8);
+                self.buf.push(by as u8);
+            }
+            pos += k;
+        }
+    }
+
+    /// Write `S_TICK_END` directly (always the last frame of the tick).
+    #[inline]
+    pub(crate) fn write_tick_end_direct(
+        &mut self,
+        tick: u32,
+        move_seq: u32,
+        vx: f32,
+        vy: f32,
+        state: u8,
+        layer: u8,
+    ) {
+        const TICK_END_LEN: usize = 2 + 1 + 4 + 4 + 4 + 4 + 1 + 1; // 21 bytes
+        if TICK_END_LEN > self.room() && self.has_content() {
+            self.next();
+        }
+        let mut f = [0u8; TICK_END_LEN];
+        f[0..2].copy_from_slice(&((TICK_END_LEN - 2) as u16).to_le_bytes());
+        f[2] = S_TICK_END;
+        f[3..7].copy_from_slice(&tick.to_le_bytes());
+        f[7..11].copy_from_slice(&move_seq.to_le_bytes());
+        f[11..15].copy_from_slice(&vx.to_le_bytes());
+        f[15..19].copy_from_slice(&vy.to_le_bytes());
+        f[19] = state;
+        f[20] = layer;
+        self.buf.extend_from_slice(&f);
+    }
+
     /// Unreliable frames; STATE frames are split by record to fill each datagram.
+    #[cfg(test)]
     pub(crate) fn unrel(&mut self, frames: &[u8]) {
         const STATE_HDR: usize = 3 + 4 + 2;
         let mut p = 0;
@@ -787,6 +975,7 @@ impl Packer {
 }
 
 /// Pack a tick's reliable + unreliable output for `s`, returning `(buf, segs)` or `None` if killed.
+#[cfg(test)]
 pub(crate) fn pack_tick_into(
     s: &Session,
     events: &[u8],
@@ -832,21 +1021,68 @@ pub(crate) fn pack_tick_into(
     Some(pk.finish())
 }
 
-/// Queue one tick's output for a client and send it via GSO + sendmmsg.
-pub fn send_tick(
+/// Queue one tick's output for a client directly from `sends`/`recs`/`bobs` (zero intermediate copy).
+#[allow(clippy::too_many_arguments)]
+pub fn send_tick_direct(
     s: &Session,
     events: &[u8],
     bcast: &[Arc<Vec<u8>>],
     rel: &[u8],
-    unrel: &[u8],
+    sends: &[u32],
+    recs: &[[u8; STATE_RECORD]],
+    bobs: &[(u32, (i8, i8))],
     tick: u32,
+    move_seq: u32,
+    vx: f32,
+    vy: f32,
+    state: u8,
+    layer: u8,
     stats: &NetStats,
 ) -> u64 {
     TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
         let buf = tx.buf();
-        let Some((buf, segs)) = pack_tick_into(s, events, bcast, rel, unrel, tick, buf, stats) else {
-            return 0;
+        let (buf, segs) = {
+            let mut st = s.st.lock().unwrap();
+            let st = &mut *st;
+            let add = |st: &mut SessState, body: Body| {
+                st.out_bytes += body.bytes().len();
+                let seq = st.next_seq;
+                st.next_seq += 1;
+                st.out.push_back(RelOut {
+                    seq,
+                    body,
+                    sent_tick: NEVER,
+                });
+            };
+            if !events.is_empty() {
+                split_frames(events, |c| add(st, Body::Own(c.to_vec())));
+            }
+            for b in bcast {
+                add(st, Body::Shared(b.clone()));
+            }
+            if !rel.is_empty() {
+                split_frames(rel, |c| add(st, Body::Own(c.to_vec())));
+            }
+            if st.out_bytes > MAX_BACKLOG {
+                stats.slow_kicks.fetch_add(1, Ordering::Relaxed);
+                s.kill.store(true, Ordering::Relaxed);
+                tx.pool.push(buf);
+                return 0;
+            }
+            let hdr = (s.id, st.recv_next, tick, st.next_seq);
+            let mut pk = Packer::new(buf, hdr);
+            for m in st.out.iter_mut() {
+                if m.sent_tick != NEVER && tick.wrapping_sub(m.sent_tick) < RESEND_TICKS {
+                    continue;
+                }
+                pk.rel(m.seq, m.body.bytes());
+                m.sent_tick = tick;
+            }
+            pk.write_state_direct(tick, sends, recs);
+            pk.write_bobbers_direct(tick, bobs);
+            pk.write_tick_end_direct(tick, move_seq, vx, vy, state, layer);
+            pk.finish()
         };
         let total = buf.len() as u64;
         if segs <= MAX_SEGS {

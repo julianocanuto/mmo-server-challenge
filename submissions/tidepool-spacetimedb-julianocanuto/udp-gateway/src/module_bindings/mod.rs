@@ -20,6 +20,7 @@ pub mod tick_output_table;
 pub mod tick_output_type;
 pub mod world_kinematics_type;
 pub mod world_state_type;
+pub mod world_stock_type;
 
 pub use box_card_type::BoxCard;
 pub use cast_state_type::CastState;
@@ -35,6 +36,7 @@ pub use tick_output_table::*;
 pub use tick_output_type::TickOutput;
 pub use world_kinematics_type::WorldKinematics;
 pub use world_state_type::WorldState;
+pub use world_stock_type::WorldStock;
 
 #[derive(Clone, PartialEq, Debug)]
 

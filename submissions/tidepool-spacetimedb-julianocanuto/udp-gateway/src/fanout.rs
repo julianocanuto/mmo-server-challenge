@@ -1,12 +1,11 @@
 //! High-throughput zero-alloc 20 Hz spatial-grid visibility & multi-core fan-out.
 //!
-//! Ported from `crates/server/src/game.rs` to consume `TickOutput` from SpacetimeDB
-//! and fan out exact v1 wire frames via `udp::send_tick` + `udp::flush_workers`.
+//! Optimized for maximum player concurrency:
+//! - 200x200 spatial grid (50-unit cells -> 160 KB `start[]`, only 7 rows scanned per viewer)
+//! - True O(N) counting sort into a single cache-line-friendly `GridItem` array (zero alloc)
+//! - Direct zero-copy `S_STATE`/`S_BOBBERS`/`S_TICK_END` packing into UDP GSO buffers
 
-use crate::proto::{
-    begin, end, Put, S_BOBBERS, S_CHAT, S_INFO, S_LEAVE, S_STATE, S_TICK_END, STATE_MAX_RECORDS,
-    STATE_RECORD,
-};
+use crate::proto::{begin, end, Put, S_CHAT, S_INFO, S_LEAVE, STATE_RECORD};
 use crate::udp::{self, NetStats, Session};
 use crate::wire_batch::{decode_chats, decode_joins, decode_snapshot, decode_unicast};
 use rayon::prelude::*;
@@ -20,14 +19,13 @@ pub const AOI: f32 = 150.0;
 pub const AOI_KEEP: f32 = 155.0;
 pub const NEAR: f32 = 50.0;
 pub const FAR_EVERY: u32 = 4;
-pub const CELL: f32 = 25.0;
-pub const GRID: usize = (WORLD / CELL) as usize; // 400
+pub const CELL: f32 = 50.0;
+pub const GRID: usize = (WORLD / CELL) as usize; // 200 (40,000 cells)
+const CELLS: usize = GRID * GRID;
 const NONE: u32 = u32::MAX;
 
 /// LEAVE ids per frame over UDP (one frame must fit a datagram).
 const LEAVE_UDP_IDS: usize = 300;
-/// Bobber entries per S_BOBBERS frame.
-const BOBBERS_MAX: usize = 200;
 
 const FL_CHANGED: u8 = 1;
 const FL_CHAT: u8 = 2;
@@ -35,9 +33,20 @@ const FL_DUE: u8 = 4;
 
 #[inline]
 fn cell_xy(x: f32, y: f32) -> (usize, usize) {
-    let cx = ((x / CELL) as usize).min(GRID - 1);
-    let cy = ((y / CELL) as usize).min(GRID - 1);
+    let cx = ((x * (1.0 / CELL)) as usize).min(GRID - 1);
+    let cy = ((y * (1.0 / CELL)) as usize).min(GRID - 1);
     (cx, cy)
+}
+
+/// Cache-line-friendly packed spatial grid entry (20 bytes, 1 sequential memory stream).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GridItem {
+    pub x: f32,
+    pub y: f32,
+    pub slot: u32,
+    pub id: u32,
+    pub fl: u8,
 }
 
 #[derive(Default)]
@@ -45,7 +54,6 @@ pub struct View {
     pub vis: Vec<(u32, u32)>, // (slot, id) visible last tick
     pub vis_new: Vec<(u32, u32)>,
     pub out: Vec<u8>,
-    pub unrel: Vec<u8>,
     pub events: Vec<u8>,
 }
 
@@ -54,31 +62,24 @@ impl View {
         self.vis.clear();
         self.vis_new.clear();
         self.out.clear();
-        self.unrel.clear();
         self.events.clear();
     }
 }
 
 pub struct Grid {
-    pub start: Vec<u32>, // GRID*GRID + 1
-    pub items: Vec<u32>,
-    pub keys: Vec<u64>,
-    pub px: Vec<f32>,
-    pub py: Vec<f32>,
-    pub gid: Vec<u32>,
-    pub fl: Vec<u8>,
+    pub start: Vec<u32>,     // CELLS + 1
+    pub cursor: Vec<u32>,    // CELLS (reused scatter cursor)
+    pub slot_cell: Vec<u32>, // per-slot cell index
+    pub items: Vec<GridItem>,
 }
 
 impl Grid {
     pub fn new() -> Self {
         Grid {
-            start: vec![0; GRID * GRID + 1],
+            start: vec![0; CELLS + 1],
+            cursor: vec![0; CELLS],
+            slot_cell: Vec::new(),
             items: Vec::new(),
-            keys: Vec::new(),
-            px: Vec::new(),
-            py: Vec::new(),
-            gid: Vec::new(),
-            fl: Vec::new(),
         }
     }
 }
@@ -271,79 +272,84 @@ impl GatewayWorld {
         }
     }
 
+    /// Encode 13-byte STATE records and build the 200x200 spatial grid in O(N) counting sort
+    /// with zero per-tick heap allocations after warmup.
     pub fn encode_and_grid(&mut self) {
         let n = self.alive.len();
-        let (recs, changed) = (&mut self.recs, &mut self.changed);
-        let (ids, xs, ys, states, prev, alive) = (
-            &self.ids,
-            &self.xs,
-            &self.ys,
-            &self.states,
-            &mut self.prev_states,
-            &self.alive,
-        );
-        recs.par_iter_mut()
-            .zip(changed.par_iter_mut())
-            .zip(prev.par_iter_mut())
-            .enumerate()
-            .for_each(|(i, ((r, ch), pv))| {
-                if !alive[i] {
-                    return;
-                }
-                r[0..4].copy_from_slice(&ids[i].to_le_bytes());
-                r[4..8].copy_from_slice(&xs[i].to_le_bytes());
-                r[8..12].copy_from_slice(&ys[i].to_le_bytes());
-                r[12] = states[i];
-                *ch = states[i] != *pv;
-                *pv = states[i];
-            });
-
         let gr = &mut self.grid;
-        let (xs, ys, alive) = (&self.xs, &self.ys, &self.alive);
-        gr.keys.clear();
-        gr.keys.par_extend((0..n).into_par_iter().filter(|&i| alive[i]).map(|i| {
-            let (cx, cy) = cell_xy(xs[i], ys[i]);
-            (((cy * GRID + cx) as u64) << 32) | i as u64
-        }));
-        gr.keys.par_sort_unstable();
-        let keys = &gr.keys;
-        gr.items.clear();
-        gr.items.par_extend(keys.par_iter().map(|k| *k as u32));
-        gr.px.clear();
-        gr.px.par_extend(gr.items.par_iter().map(|&q| xs[q as usize]));
-        gr.py.clear();
-        gr.py.par_extend(gr.items.par_iter().map(|&q| ys[q as usize]));
-        let (ids, changed, chat_idx, tick) = (&self.ids, &self.changed, &self.chat_idx, self.tick);
-        gr.gid.clear();
-        gr.gid
-            .par_extend(gr.items.par_iter().map(|&q| ids[q as usize]));
-        gr.fl.clear();
-        gr.fl.par_extend(gr.items.par_iter().map(|&q| {
-            let q = q as usize;
-            let mut f = 0;
-            if changed[q] {
+        if gr.slot_cell.len() < n {
+            gr.slot_cell.resize(n, 0);
+        }
+        gr.start.fill(0);
+
+        let mut alive_count = 0usize;
+        for i in 0..n {
+            if !self.alive[i] {
+                continue;
+            }
+            alive_count += 1;
+            let id = self.ids[i];
+            let x = self.xs[i];
+            let y = self.ys[i];
+            let st = self.states[i];
+
+            let r = &mut self.recs[i];
+            r[0..4].copy_from_slice(&id.to_le_bytes());
+            r[4..8].copy_from_slice(&x.to_le_bytes());
+            r[8..12].copy_from_slice(&y.to_le_bytes());
+            r[12] = st;
+
+            self.changed[i] = st != self.prev_states[i];
+            self.prev_states[i] = st;
+
+            let (cx, cy) = cell_xy(x, y);
+            let cell = cy * GRID + cx;
+            gr.slot_cell[i] = cell as u32;
+            gr.start[cell + 1] += 1;
+        }
+
+        // Prefix sum
+        let mut acc = 0u32;
+        for s in gr.start.iter_mut() {
+            acc += *s;
+            *s = acc;
+        }
+        gr.cursor.copy_from_slice(&gr.start[..CELLS]);
+        if gr.items.len() < alive_count {
+            gr.items.resize(alive_count, GridItem::default());
+        } else {
+            gr.items.truncate(alive_count);
+        }
+
+        // Single scatter pass into packed GridItem array
+        let tick = self.tick;
+        for i in 0..n {
+            if !self.alive[i] {
+                continue;
+            }
+            let cell = gr.slot_cell[i] as usize;
+            let pos = gr.cursor[cell] as usize;
+            gr.cursor[cell] = (pos + 1) as u32;
+
+            let id = self.ids[i];
+            let mut f = 0u8;
+            if self.changed[i] {
                 f |= FL_CHANGED;
             }
-            if chat_idx[q] != NONE {
+            if self.chat_idx[i] != NONE {
                 f |= FL_CHAT;
             }
-            if tick.wrapping_add(ids[q]) % FAR_EVERY == 0 {
+            if tick.wrapping_add(id) % FAR_EVERY == 0 {
                 f |= FL_DUE;
             }
-            f
-        }));
-        const CHUNK: usize = 4096;
-        gr.start.par_chunks_mut(CHUNK).enumerate().for_each(|(k, chunk)| {
-            let base = (k * CHUNK) as u64;
-            let mut j = keys.partition_point(|x| (x >> 32) < base);
-            for (o, s) in chunk.iter_mut().enumerate() {
-                let c = base + o as u64;
-                while j < keys.len() && (keys[j] >> 32) < c {
-                    j += 1;
-                }
-                *s = j as u32;
-            }
-        });
+            gr.items[pos] = GridItem {
+                x: self.xs[i],
+                y: self.ys[i],
+                slot: i as u32,
+                id,
+                fl: f,
+            };
+        }
     }
 
     pub fn fanout(&mut self, broadcast: &[u8], stats: &NetStats) -> u64 {
@@ -374,24 +380,33 @@ impl GatewayWorld {
                 if !ctx.alive[v] {
                     return 0u64;
                 }
-                TL.with(|tl| build_view(v, view, &ctx, &mut tl.borrow_mut()));
-                let n = if let Some(s) = slot_peer[v].as_ref() {
-                    udp::send_tick(
-                        s,
-                        &view.events,
-                        &bchunks,
-                        &view.out,
-                        &view.unrel,
-                        ctx.tick,
-                        stats,
-                    )
-                } else {
-                    0
-                };
-                view.events.clear();
-                view.out.clear();
-                view.unrel.clear();
-                n
+                TL.with(|tl| {
+                    let tl = &mut *tl.borrow_mut();
+                    build_view_scan(v, view, &ctx, tl);
+                    let n = if let Some(s) = slot_peer[v].as_ref() {
+                        udp::send_tick_direct(
+                            s,
+                            &view.events,
+                            &bchunks,
+                            &view.out,
+                            &tl.sends,
+                            ctx.recs,
+                            &tl.bobs,
+                            ctx.tick,
+                            ctx.move_seq[v],
+                            ctx.xs[v],
+                            ctx.ys[v],
+                            ctx.states[v],
+                            ctx.layers[v],
+                            stats,
+                        )
+                    } else {
+                        0
+                    };
+                    view.events.clear();
+                    view.out.clear();
+                    n
+                })
             })
             .sum::<u64>();
         udp::flush_workers(stats);
@@ -404,7 +419,10 @@ impl GatewayWorld {
     }
 }
 
-fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
+/// Scans the 200x200 spatial grid around viewer `v`, populates reliable frames in `view.out`
+/// (`INFO`, `LEAVE`, `CHAT`), and leaves `tl.sends` + `tl.bobs` ready for direct zero-copy
+/// `Packer` writing.
+fn build_view_scan(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
     let n = c.alive.len();
     if tl.stamp.len() < n {
         tl.stamp.resize(n, 0);
@@ -422,16 +440,21 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
     tl.sends.clear();
     tl.enters.clear();
     tl.chat_from.clear();
+    tl.bobs.clear();
     view.vis_new.clear();
 
     let (vx, vy) = (c.xs[v], c.ys[v]);
     let tick = c.tick;
     const R: f32 = AOI_KEEP;
+    const R2: f32 = AOI_KEEP * AOI_KEEP;
+    const AOI2: f32 = AOI * AOI;
+    const NEAR2: f32 = NEAR * NEAR;
     let (_, y0) = cell_xy(0.0, (vy - R).max(0.0));
     let (_, y1) = cell_xy(0.0, (vy + R).max(0.0));
     let g = c.grid;
     for gy in y0..=y1 {
-        let (top, bot) = (gy as f32 * CELL, (gy + 1) as f32 * CELL);
+        let top = gy as f32 * CELL;
+        let bot = top + CELL;
         let dy = if vy < top {
             top - vy
         } else if vy > bot {
@@ -442,51 +465,53 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
         if dy > R {
             continue;
         }
-        let w = (R * R - dy * dy).sqrt() + 0.01;
+        let w = (R2 - dy * dy).sqrt() + 0.01;
         let (x0, _) = cell_xy((vx - w).max(0.0), 0.0);
         let (x1, _) = cell_xy((vx + w).max(0.0), 0.0);
         let row = gy * GRID;
         let a = g.start[row + x0] as usize;
         let b = g.start[row + x1 + 1] as usize;
-        let (items, px, py, gid, fl) = (
-            &g.items[a..b],
-            &g.px[a..b],
-            &g.py[a..b],
-            &g.gid[a..b],
-            &g.fl[a..b],
-        );
-        for k in 0..items.len() {
-            let dx = px[k] - vx;
-            let dy = py[k] - vy;
+        let items = &g.items[a..b];
+        for item in items {
+            let dx = item.x - vx;
+            let dy = item.y - vy;
             let d2 = dx * dx + dy * dy;
-            if d2 > AOI_KEEP * AOI_KEEP {
+            if d2 > R2 {
                 continue;
             }
-            let q = items[k] as usize;
+            let q = item.slot as usize;
             if q == v {
                 continue;
             }
-            let id = gid[k];
+            let id = item.id;
             let seen = tl.stamp[q] == was | id as u64;
-            if !seen && d2 > AOI * AOI {
+            if !seen && d2 > AOI2 {
                 continue;
             }
             tl.stamp[q] = kept | id as u64;
-            view.vis_new.push((q as u32, id));
-            let f = fl[k];
+            view.vis_new.push((item.slot, id));
+            let f = item.fl;
             if !seen {
-                tl.enters.push(q as u32);
-                tl.sends.push(q as u32);
-            } else if d2 <= NEAR * NEAR || f & (FL_CHANGED | FL_DUE) != 0 {
-                tl.sends.push(q as u32);
+                tl.enters.push(item.slot);
+                tl.sends.push(item.slot);
+            } else if d2 <= NEAR2 || f & (FL_CHANGED | FL_DUE) != 0 {
+                tl.sends.push(item.slot);
             }
-            if f & FL_CHAT != 0 && d2 <= AOI * AOI {
-                tl.chat_from.push(q as u32);
+            if f & FL_CHAT != 0 && d2 <= AOI2 {
+                tl.chat_from.push(item.slot);
             }
         }
     }
     if c.chat_idx[v] != NONE {
         tl.chat_from.push(v as u32);
+    }
+
+    // Collect bobbers for players in this tick's STATE
+    for &q in &tl.sends {
+        let b = c.bob[q as usize];
+        if b != (0, 0) {
+            tl.bobs.push((c.ids[q as usize], b));
+        }
     }
 
     let out = &mut view.out;
@@ -495,32 +520,6 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
         let a = begin(out, S_INFO);
         out.u32(c.ids[q]).str(&c.names[q]);
         end(out, a);
-    }
-
-    // Unreliable lane: STATE, BOBBERS, TICK_END
-    let st = &mut view.unrel;
-    for chunk in tl.sends.chunks(STATE_MAX_RECORDS) {
-        let a = begin(st, S_STATE);
-        st.u32(tick).u16(chunk.len() as u16);
-        for &q in chunk {
-            st.extend_from_slice(&c.recs[q as usize]);
-        }
-        end(st, a);
-    }
-    tl.bobs.clear();
-    for &q in &tl.sends {
-        let b = c.bob[q as usize];
-        if b != (0, 0) {
-            tl.bobs.push((c.ids[q as usize], b));
-        }
-    }
-    for chunk in tl.bobs.chunks(BOBBERS_MAX) {
-        let a = begin(st, S_BOBBERS);
-        st.u32(tick).u16(chunk.len() as u16);
-        for &(id, (bx, by)) in chunk {
-            st.u32(id).i8(bx).i8(by);
-        }
-        end(st, a);
     }
 
     // Reliable LEAVE frames (<= 300 IDs per frame on UDP)
@@ -556,16 +555,6 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
         end(out, a);
     }
 
-    // Unreliable TICK_END (always last)
-    let a = begin(st, S_TICK_END);
-    st.u32(tick)
-        .u32(c.move_seq[v])
-        .f32(vx)
-        .f32(vy)
-        .u8(c.states[v])
-        .u8(c.layers[v]);
-    end(st, a);
-
     std::mem::swap(&mut view.vis, &mut view.vis_new);
 }
 
@@ -577,7 +566,9 @@ fn patch_count(out: &mut [u8], at: usize, n: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::for_each_frame;
+    use crate::proto::{for_each_frame, S_BOBBERS, S_STATE, S_TICK_END};
+    use crate::udp::Packer;
+    use crate::udp_wire::{parse_data, DGRAM_MAX};
 
     fn make_snap(slots: &[(u32, u32, f32, f32, u8, (i8, i8))]) -> Vec<u8> {
         let max_slots = slots.iter().map(|s| s.0 + 1).max().unwrap_or(0);
@@ -587,12 +578,12 @@ mod tests {
         for &(slot, id, x, y, state, (bx, by)) in slots {
             b.extend_from_slice(&slot.to_le_bytes());
             b.extend_from_slice(&id.to_le_bytes());
-            b.extend_from_slice(&id.to_le_bytes()); // conn_id
+            b.extend_from_slice(&id.to_le_bytes());
             b.extend_from_slice(&x.to_le_bytes());
             b.extend_from_slice(&y.to_le_bytes());
-            b.extend_from_slice(&1u32.to_le_bytes()); // move_seq
+            b.extend_from_slice(&1u32.to_le_bytes());
             b.push(state);
-            b.push(0); // layer
+            b.push(0);
             b.push(bx as u8);
             b.push(by as u8);
         }
@@ -622,10 +613,24 @@ mod tests {
         out
     }
 
-    fn state_ids(unrel: &[u8]) -> Vec<u32> {
+    fn pack_unrel(w: &GatewayWorld, v: usize, tl: &Tl) -> Vec<(u8, Vec<u8>)> {
+        let mut pk = Packer::new(Vec::new(), (1, 1, w.tick, 1));
+        pk.write_state_direct(w.tick, &tl.sends, &w.recs);
+        pk.write_bobbers_direct(w.tick, &tl.bobs);
+        pk.write_tick_end_direct(w.tick, w.move_seq[v], w.xs[v], w.ys[v], w.states[v], w.layers[v]);
+        let (buf, _segs) = pk.finish();
+        let mut ops = Vec::new();
+        for chunk in buf.chunks(DGRAM_MAX) {
+            let d = parse_data(chunk).unwrap();
+            ops.extend(parse_ops(d.unrel));
+        }
+        ops
+    }
+
+    fn state_ids(unrel_ops: &[(u8, Vec<u8>)]) -> Vec<u32> {
         let mut ids = Vec::new();
-        for (op, p) in parse_ops(unrel) {
-            if op == S_STATE {
+        for (op, p) in unrel_ops {
+            if *op == S_STATE {
                 let n = u16::from_le_bytes([p[4], p[5]]) as usize;
                 for i in 0..n {
                     let off = 6 + i * STATE_RECORD;
@@ -640,11 +645,6 @@ mod tests {
     fn visibility_radius_hysteresis_and_cadence() {
         let mut w = GatewayWorld::new();
         let mut peers = HashMap::new();
-        // Viewer 0 at (1000, 1000)
-        // Player 1 (near, 30u): (1030, 1000) -> always visible, 20 Hz
-        // Player 2 (far, 100u): (1100, 1000) -> visible, 5 Hz (every 4 ticks)
-        // Player 3 (edge, 152u): (1152, 1000) -> NOT visible initially (> 150)
-        // Player 4 (out, 160u): (1160, 1000) -> never visible
         let joins = make_joins(&[
             (0, 10, "v0"),
             (1, 11, "near"),
@@ -680,30 +680,24 @@ mod tests {
             grid: &w.grid,
         };
         let mut view = std::mem::take(&mut w.views[0]);
-        build_view(0, &mut view, &ctx, &mut tl);
+        build_view_scan(0, &mut view, &ctx, &mut tl);
         let rel_ops = parse_ops(&view.out);
-        let unrel_ops = parse_ops(&view.unrel);
-        // INFO sent for 11 and 12 (not 13 or 14)
+        let unrel_ops = pack_unrel(&w, 0, &tl);
         let info_ids: Vec<u32> = rel_ops
             .iter()
             .filter(|(op, _)| *op == S_INFO)
             .map(|(_, p)| u32::from_le_bytes(p[0..4].try_into().unwrap()))
             .collect();
         assert_eq!(info_ids, vec![11, 12]);
-        assert_eq!(state_ids(&view.unrel), vec![11, 12]);
-        // BOBBERS sent for 11
+        assert_eq!(state_ids(&unrel_ops), vec![11, 12]);
         assert!(unrel_ops.iter().any(|(op, _)| *op == S_BOBBERS));
-        // TICK_END is last frame
         assert_eq!(unrel_ops.last().unwrap().0, S_TICK_END);
         view.out.clear();
-        view.unrel.clear();
         w.views[0] = view;
         w.end_tick();
 
-        // Next 4 ticks: player 11 (near) sent EVERY tick; player 12 (far, id=12) sent ONLY when (tick + 12) % 4 == 0 -> tick 4!
         let mut far_hits = 0usize;
         for tick in 1..=4u32 {
-            // Move player 12 to 152u at tick 2 (hysteresis keeps it!), then 156u at tick 5
             let x12 = if tick >= 2 { 1152.0 } else { 1100.0 };
             let snap = make_snap(&[
                 (0, 10, 1000.0, 1000.0, 0, (0, 0)),
@@ -729,22 +723,20 @@ mod tests {
                 grid: &w.grid,
             };
             let mut view = std::mem::take(&mut w.views[0]);
-            build_view(0, &mut view, &ctx, &mut tl);
-            let sids = state_ids(&view.unrel);
+            build_view_scan(0, &mut view, &ctx, &mut tl);
+            let unrel_ops = pack_unrel(&w, 0, &tl);
+            let sids = state_ids(&unrel_ops);
             assert!(sids.contains(&11), "near player must update every tick");
             if sids.contains(&12) {
                 far_hits += 1;
             }
-            // No LEAVE for 12 while at 152u (<= 155u hysteresis)
             assert!(!parse_ops(&view.out).iter().any(|(op, _)| *op == S_LEAVE));
             view.out.clear();
-            view.unrel.clear();
             w.views[0] = view;
             w.end_tick();
         }
         assert_eq!(far_hits, 1, "far player must update exactly once per 4 ticks (5 Hz)");
 
-        // Tick 5: player 12 moves to 156u (> 155u) -> must emit LEAVE(12)
         let snap5 = make_snap(&[
             (0, 10, 1000.0, 1000.0, 0, (0, 0)),
             (1, 11, 1030.0, 1000.0, 0, (0, 0)),
@@ -769,7 +761,8 @@ mod tests {
             grid: &w.grid,
         };
         let mut view = std::mem::take(&mut w.views[0]);
-        build_view(0, &mut view, &ctx, &mut tl);
+        build_view_scan(0, &mut view, &ctx, &mut tl);
+        let unrel_ops = pack_unrel(&w, 0, &tl);
         let leave_ops: Vec<_> = parse_ops(&view.out)
             .into_iter()
             .filter(|(op, _)| *op == S_LEAVE)
@@ -777,6 +770,6 @@ mod tests {
         assert_eq!(leave_ops.len(), 1);
         let left_id = u32::from_le_bytes(leave_ops[0].1[6..10].try_into().unwrap());
         assert_eq!(left_id, 12);
-        assert!(!state_ids(&view.unrel).contains(&12));
+        assert!(!state_ids(&unrel_ops).contains(&12));
     }
 }

@@ -65,16 +65,36 @@ pub struct Data<'a> {
     pub unrel: &'a [u8],
 }
 
-pub fn parse_data(d: &[u8]) -> Option<Data<'_>> {
+pub struct DataHdr {
+    pub session: u32,
+    pub ack: u32,
+    pub tick: u32,
+    pub rel_next: u32,
+    pub seg: u8,
+    pub nseg: u8,
+}
+
+/// Zero-alloc DATA datagram parser: populates `rel_out` (cleared first) with `(seq, body)` slices.
+#[inline]
+pub fn parse_data_into<'a>(
+    d: &'a [u8],
+    rel_out: &mut Vec<(u32, &'a [u8])>,
+) -> Option<(DataHdr, &'a [u8])> {
     if d.len() < DATA_HDR || d[0] != K_DATA {
         return None;
     }
     let u32at = |i: usize| u32::from_le_bytes(d[i..i + 4].try_into().unwrap());
-    let (session, ack, tick, rel_next) = (u32at(1), u32at(5), u32at(9), u32at(13));
-    let (seg, nseg) = (d[17], d[18]);
+    let hdr = DataHdr {
+        session: u32at(1),
+        ack: u32at(5),
+        tick: u32at(9),
+        rel_next: u32at(13),
+        seg: d[17],
+        nseg: d[18],
+    };
     let nrel = u16::from_le_bytes([d[19], d[20]]) as usize;
     let mut p = DATA_HDR;
-    let mut rel = Vec::with_capacity(nrel);
+    rel_out.clear();
     for _ in 0..nrel {
         if d.len() < p + REL_HDR {
             return None;
@@ -85,10 +105,9 @@ pub fn parse_data(d: &[u8]) -> Option<Data<'_>> {
         if d.len() < p + len {
             return None;
         }
-        rel.push((seq, &d[p..p + len]));
+        rel_out.push((seq, &d[p..p + len]));
         p += len;
     }
-    // Unreliable frames run until the end or until zero padding.
     let mut e = p;
     while e + 2 <= d.len() {
         let len = u16::from_le_bytes([d[e], d[e + 1]]) as usize;
@@ -97,15 +116,21 @@ pub fn parse_data(d: &[u8]) -> Option<Data<'_>> {
         }
         e += 2 + len;
     }
+    Some((hdr, &d[p..e]))
+}
+
+pub fn parse_data(d: &[u8]) -> Option<Data<'_>> {
+    let mut rel = Vec::new();
+    let (hdr, unrel) = parse_data_into(d, &mut rel)?;
     Some(Data {
-        session,
-        ack,
-        tick,
-        rel_next,
-        seg,
-        nseg,
+        session: hdr.session,
+        ack: hdr.ack,
+        tick: hdr.tick,
+        rel_next: hdr.rel_next,
+        seg: hdr.seg,
+        nseg: hdr.nseg,
         rel,
-        unrel: &d[p..e],
+        unrel,
     })
 }
 

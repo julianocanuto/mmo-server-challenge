@@ -8,20 +8,7 @@ use spacetimedb_sdk::__codegen::{self as __sdk, __lib, __sats, __ws};
 #[sats(crate = __lib)]
 pub struct WorldKinematics {
     pub id: u8,
-    pub alive: Vec<u8>,
-    pub player_ids: Vec<u32>,
-    pub conn_ids: Vec<u32>,
-    pub xs: Vec<f32>,
-    pub ys: Vec<f32>,
-    pub dxs: Vec<f32>,
-    pub dys: Vec<f32>,
-    pub move_seqs: Vec<u32>,
-    pub states: Vec<u8>,
-    pub layers: Vec<u8>,
-    pub boat_lvs: Vec<u8>,
-    pub bob_xs: Vec<i8>,
-    pub bob_ys: Vec<i8>,
-    pub next_events: Vec<u32>,
+    pub slots_blob: Vec<u8>,
     pub free_slots: Vec<u32>,
 }
 
@@ -34,20 +21,7 @@ impl __sdk::InModule for WorldKinematics {
 /// Provides typed access to columns for query building.
 pub struct WorldKinematicsCols {
     pub id: __sdk::__query_builder::Col<WorldKinematics, u8>,
-    pub alive: __sdk::__query_builder::Col<WorldKinematics, Vec<u8>>,
-    pub player_ids: __sdk::__query_builder::Col<WorldKinematics, Vec<u32>>,
-    pub conn_ids: __sdk::__query_builder::Col<WorldKinematics, Vec<u32>>,
-    pub xs: __sdk::__query_builder::Col<WorldKinematics, Vec<f32>>,
-    pub ys: __sdk::__query_builder::Col<WorldKinematics, Vec<f32>>,
-    pub dxs: __sdk::__query_builder::Col<WorldKinematics, Vec<f32>>,
-    pub dys: __sdk::__query_builder::Col<WorldKinematics, Vec<f32>>,
-    pub move_seqs: __sdk::__query_builder::Col<WorldKinematics, Vec<u32>>,
-    pub states: __sdk::__query_builder::Col<WorldKinematics, Vec<u8>>,
-    pub layers: __sdk::__query_builder::Col<WorldKinematics, Vec<u8>>,
-    pub boat_lvs: __sdk::__query_builder::Col<WorldKinematics, Vec<u8>>,
-    pub bob_xs: __sdk::__query_builder::Col<WorldKinematics, Vec<i8>>,
-    pub bob_ys: __sdk::__query_builder::Col<WorldKinematics, Vec<i8>>,
-    pub next_events: __sdk::__query_builder::Col<WorldKinematics, Vec<u32>>,
+    pub slots_blob: __sdk::__query_builder::Col<WorldKinematics, Vec<u8>>,
     pub free_slots: __sdk::__query_builder::Col<WorldKinematics, Vec<u32>>,
 }
 
@@ -56,20 +30,7 @@ impl __sdk::__query_builder::HasCols for WorldKinematics {
     fn cols(table_name: &'static str) -> Self::Cols {
         WorldKinematicsCols {
             id: __sdk::__query_builder::Col::new(table_name, "id"),
-            alive: __sdk::__query_builder::Col::new(table_name, "alive"),
-            player_ids: __sdk::__query_builder::Col::new(table_name, "player_ids"),
-            conn_ids: __sdk::__query_builder::Col::new(table_name, "conn_ids"),
-            xs: __sdk::__query_builder::Col::new(table_name, "xs"),
-            ys: __sdk::__query_builder::Col::new(table_name, "ys"),
-            dxs: __sdk::__query_builder::Col::new(table_name, "dxs"),
-            dys: __sdk::__query_builder::Col::new(table_name, "dys"),
-            move_seqs: __sdk::__query_builder::Col::new(table_name, "move_seqs"),
-            states: __sdk::__query_builder::Col::new(table_name, "states"),
-            layers: __sdk::__query_builder::Col::new(table_name, "layers"),
-            boat_lvs: __sdk::__query_builder::Col::new(table_name, "boat_lvs"),
-            bob_xs: __sdk::__query_builder::Col::new(table_name, "bob_xs"),
-            bob_ys: __sdk::__query_builder::Col::new(table_name, "bob_ys"),
-            next_events: __sdk::__query_builder::Col::new(table_name, "next_events"),
+            slots_blob: __sdk::__query_builder::Col::new(table_name, "slots_blob"),
             free_slots: __sdk::__query_builder::Col::new(table_name, "free_slots"),
         }
     }
