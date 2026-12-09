@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0A1C2B">
+<title>Tidepool</title>
+<link rel="stylesheet" href="style.css?v=5">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="mark" viewBox="0 0 32 32">
+    <circle cx="16" cy="16" r="15" fill="#FFB547"/>
+    <path d="M2.6 19.5c2.2-1.6 4.4-1.6 6.6 0s4.4 1.6 6.6 0 4.4-1.6 6.6 0 4.4 1.6 6.6 0V22a15 15 0 0 1-26.4 0Z" fill="#0F4E78"/>
+    <path d="M18 6.5v11.2a4.2 4.2 0 0 1-8.4 0v-1.6" fill="none" stroke="#0A1C2B" stroke-width="2.4" stroke-linecap="round"/>
+    <path d="M9.6 16.1l-1.9 2.2" stroke="#0A1C2B" stroke-width="2.4" stroke-linecap="round"/>
+    <circle cx="18" cy="5.6" r="1.6" fill="#0A1C2B"/>
+  </symbol>
+</svg>
+<div id="app">
+  <header id="topbar">
+    <div class="brand"><svg class="logo"><use href="#mark"/></svg><span class="word">Tidepool</span></div>
+    <nav id="zones" aria-label="Fishing zones"></nav>
+    <div class="wallet">
+      <div class="stat"><label>Cash</label><b id="money">$0.00</b><span id="goal" class="goal hidden"></span></div>
+      <div class="stat cooler"><label>Cooler</label><b id="cooler">0/6</b><span id="cooler-value"></span></div>
+      <button id="sell" class="btn" disabled>Sell catch</button>
+    </div>
+  </header>
+
+  <main id="stage">
+    <canvas id="scene"></canvas>
+    <div id="banner" aria-hidden="true"><b></b><span></span></div>
+    <div id="hint"></div>
+    <div id="toast" role="status"></div>
+    <div id="chart">
+      <div class="chart-head"><b>Gulf chart</b><span id="chart-online"></span></div>
+      <canvas id="minimap" width="360" height="360"></canvas>
+      <div class="chart-legend"><span><i class="dot" style="background:#FF6A45"></i>You</span><span><i class="dot" style="background:#FFB547"></i>Crowds</span><span><i class="ring"></i>Frenzy</span></div>
+    </div>
+    <div id="keys" class="hidden"><span><kbd>WASD</kbd> move</span><span><kbd>Click</kbd> cast</span><span><kbd>Space</kbd> hook &amp; reel</span><span><kbd>T</kbd> check trap</span><span><kbd>Enter</kbd> chat</span></div>
+    <div id="stick" aria-label="Move"><span></span></div>
+    <div id="fight" class="hidden">
+      <div class="fight-title" id="fight-title">Fish on!</div>
+      <canvas id="meter" width="300" height="840"></canvas>
+      <div class="fight-help">Hold <kbd>Space</kbd> or the mouse to raise the bar. Keep the fish inside it.</div>
+    </div>
+  </main>
+
+  <aside id="side">
+    <div class="tabs">
+      <button data-tab="shop" class="active">Shop</button>
+      <button data-tab="upgrades">Upgrades</button>
+      <button data-tab="dex">Fishdex</button>
+      <button data-tab="anglers">Anglers</button>
+    </div>
+    <section id="tab-shop" class="tab active"></section>
+    <section id="tab-upgrades" class="tab"></section>
+    <section id="tab-dex" class="tab"></section>
+    <section id="tab-anglers" class="tab"></section>
+  </aside>
+
+  <section id="social">
+    <div class="social-head">
+      <b><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 21l5-13 5 13M8.6 17h6.8M12 8V3M7.5 5.5a6 6 0 0 1 9 0M4.8 3a10 10 0 0 1 14.4 0"/></svg>Docks radio</b>
+      <span id="online"></span>
+    </div>
+    <div id="feed" aria-live="polite"></div>
+    <form id="chat-form" autocomplete="off">
+      <input id="chat-input" maxlength="120" placeholder="Press Enter to talk to anglers nearby" aria-label="Chat">
+    </form>
+  </section>
+</div>
+
+<div id="modal" class="hidden"><div id="modal-card" role="dialog" aria-modal="true"></div></div>
+
+<div id="join">
+  <form id="join-form">
+    <svg class="join-logo"><use href="#mark"/></svg>
+    <h1>Tidepool</h1>
+    <p>Fish one shared Gulf with everyone online. Cast from the beach, save up for a bay boat, then run offshore for marlin.</p>
+    <input id="join-name" maxlength="16" placeholder="Your name" autocomplete="off" required aria-label="Your name">
+    <button class="btn big">Start fishing</button>
+    <div class="join-keys"><span><kbd>WASD</kbd> walk &amp; steer</span><span><kbd>Click</kbd> the water to cast</span><span><kbd>Space</kbd> hook, then hold to reel</span></div>
+  </form>
+</div>
+
+<script type="module" src="app.js?v=9"></script>
+</body>
+</html>

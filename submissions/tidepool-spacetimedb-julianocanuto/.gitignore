@@ -1,0 +1,5 @@
+spacetimedb-module/target/
+udp-gateway/target/
+target/
+*.log
+.spacetime/
