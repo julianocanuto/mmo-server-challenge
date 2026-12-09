@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "udp-gateway"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+spacetimedb-sdk = "=2.17.0"
+mio = { version = "1", features = ["os-poll", "net"] }
+rayon = "1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
