@@ -166,7 +166,7 @@ pub fn encode_input(buf: &mut Vec<u8>, ev: &InputEvent<'_>) {
     }
 }
 
-/// Encode a single 28-byte snapshot record into `buf`.
+/// Encode a single 28-byte snapshot record into `buf` with a single slice copy.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn push_snapshot_record(
@@ -182,16 +182,18 @@ pub fn push_snapshot_record(
     bob_x: i8,
     bob_y: i8,
 ) {
-    buf.u32(slot)
-        .u32(player_id)
-        .u32(conn_id)
-        .f32(x)
-        .f32(y)
-        .u32(move_seq)
-        .u8(state)
-        .u8(layer)
-        .i8(bob_x)
-        .i8(bob_y);
+    let mut rec = [0u8; SNAPSHOT_RECORD_BYTES];
+    rec[0..4].copy_from_slice(&slot.to_le_bytes());
+    rec[4..8].copy_from_slice(&player_id.to_le_bytes());
+    rec[8..12].copy_from_slice(&conn_id.to_le_bytes());
+    rec[12..16].copy_from_slice(&x.to_le_bytes());
+    rec[16..20].copy_from_slice(&y.to_le_bytes());
+    rec[20..24].copy_from_slice(&move_seq.to_le_bytes());
+    rec[24] = state;
+    rec[25] = layer;
+    rec[26] = bob_x as u8;
+    rec[27] = bob_y as u8;
+    buf.extend_from_slice(&rec);
 }
 
 #[inline]

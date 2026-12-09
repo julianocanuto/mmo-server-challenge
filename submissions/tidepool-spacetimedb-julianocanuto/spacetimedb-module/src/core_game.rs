@@ -212,12 +212,12 @@ impl TerrainMap {
 
     #[inline]
     pub fn cell_of(x: f32, y: f32) -> usize {
-        let t = &core().terrain;
-        let cs = t.cell as f32;
-        let hi = (t.grid - 1) as f32;
-        let c = (x / cs).floor().clamp(0.0, hi) as usize;
-        let r = (y / cs).floor().clamp(0.0, hi) as usize;
-        r * t.grid + c
+        const CS: f32 = 25.0;
+        const GRID: usize = 400;
+        const HI: f32 = (GRID - 1) as f32;
+        let c = (x / CS).floor().clamp(0.0, HI) as usize;
+        let r = (y / CS).floor().clamp(0.0, HI) as usize;
+        r * GRID + c
     }
 
     #[inline]
@@ -239,33 +239,26 @@ impl TerrainMap {
 /// Exact core movement: one tick from (x, y) in unit direction (dx, dy), clamped to [0, 10000].
 #[inline]
 pub fn step_pos(x: f32, y: f32, dx: f32, dy: f32) -> (f32, f32) {
-    let c = core();
-    let s = c.step() as f32;
-    let size = c.world.size as f32;
-    ((x + dx * s).clamp(0.0, size), (y + dy * s).clamp(0.0, size))
+    const STEP: f32 = 5.0;
+    const SIZE: f32 = 10000.0;
+    ((x + dx * STEP).clamp(0.0, SIZE), (y + dy * STEP).clamp(0.0, SIZE))
 }
 
 /// Exact core movement with terrain sliding in f32.
 #[inline]
 pub fn step_terrain(map: &TerrainMap, x: f32, y: f32, dx: f32, dy: f32, layer: u8) -> (f32, f32) {
-    let (tx, ty) = step_pos(x, y, dx, dy);
+    const STEP: f32 = 5.0;
+    const SIZE: f32 = 10000.0;
+    let tx = (x + dx * STEP).clamp(0.0, SIZE);
+    let ty = (y + dy * STEP).clamp(0.0, SIZE);
     if map.allowed_at(tx, ty, layer) {
         return (tx, ty);
     }
-    let c = core();
-    let s = c.step() as f32;
-    let size = c.world.size as f32;
-    if dx != 0.0 {
-        let sx = (x + dx * s).clamp(0.0, size);
-        if map.allowed_at(sx, y, layer) {
-            return (sx, y);
-        }
+    if dx != 0.0 && map.allowed_at(tx, y, layer) {
+        return (tx, y);
     }
-    if dy != 0.0 {
-        let sy = (y + dy * s).clamp(0.0, size);
-        if map.allowed_at(x, sy, layer) {
-            return (x, sy);
-        }
+    if dy != 0.0 && map.allowed_at(x, ty, layer) {
+        return (x, ty);
     }
     (x, y)
 }

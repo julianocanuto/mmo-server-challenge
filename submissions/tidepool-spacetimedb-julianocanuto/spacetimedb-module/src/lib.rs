@@ -8,8 +8,12 @@ pub mod sim;
 pub mod terrain;
 pub mod wire_batch;
 
-use crate::core_game::{core as core_cfg, step_terrain, unit_dir, HotspotPath, SplitMix64, TerrainMap};
-use crate::data::{game, NUM_STATS, STAT_BITE, STAT_LINE, STAT_LUCK, STAT_MARKET, STAT_REEL, STAT_ROD};
+use crate::core_game::{
+    core as core_cfg, step_terrain, unit_dir, HotspotPath, SplitMix64, TerrainMap,
+};
+use crate::data::{
+    game, NUM_STATS, STAT_BITE, STAT_LINE, STAT_LUCK, STAT_MARKET, STAT_REEL, STAT_ROD,
+};
 use crate::proto::*;
 use crate::sim::{replay, FightParams, Outcome};
 use crate::terrain::WORLD;
@@ -25,8 +29,183 @@ use std::collections::{HashMap, HashSet};
 pub const TICK_HZ: u32 = 20;
 const STOCK_CELL: f64 = 100.0;
 const STOCK_GRID: usize = 100;
+const STOCK_LEN: usize = STOCK_GRID * STOCK_GRID;
 const DENSITY: usize = 32;
 const NONE: u32 = u32::MAX;
+
+// ------------------------------------------------------------------ Packed Hot SlotKin
+
+/// 44-byte contiguous per-slot hot kinematics.
+/// Serialized as a single `Vec<u8>` blob in `world_kinematics` so BSATN uses
+/// a single `memcpy` instead of 14 per-element vector encode/decode loops.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotKin {
+    pub player_id: u32,     // 0..4
+    pub conn_id: u32,       // 4..8
+    pub x: f32,             // 8..12
+    pub y: f32,             // 12..16
+    pub dx: f32,            // 16..20
+    pub dy: f32,            // 20..24
+    pub move_seq: u32,      // 24..28
+    pub next_event: u32,    // 28..32
+    pub last_use_tick: u32, // 32..36
+    pub alive: u8,          // 36
+    pub state: u8,          // 37
+    pub layer: u8,          // 38
+    pub boat_lv: u8,        // 39
+    pub bob_x: i8,          // 40
+    pub bob_y: i8,          // 41
+    pub _pad0: u8,          // 42
+    pub _pad1: u8,          // 43
+}
+
+pub const SLOT_KIN_BYTES: usize = std::mem::size_of::<SlotKin>();
+
+impl Default for SlotKin {
+    fn default() -> Self {
+        SlotKin {
+            player_id: 0,
+            conn_id: 0,
+            x: 0.0,
+            y: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+            move_seq: 0,
+            next_event: NONE,
+            last_use_tick: NONE,
+            alive: 0,
+            state: 0,
+            layer: 0,
+            boat_lv: 0,
+            bob_x: 0,
+            bob_y: 0,
+            _pad0: 0,
+            _pad1: 0,
+        }
+    }
+}
+
+#[inline]
+pub fn pack_slots_blob(slots: &[SlotKin]) -> Vec<u8> {
+    let byte_len = slots.len() * SLOT_KIN_BYTES;
+    let mut out = Vec::with_capacity(byte_len);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: SlotKin is #[repr(C)] with explicit zeroed padding fields and
+        // size_of::<SlotKin>() == 44 on little-endian targets (wasm32, x86_64).
+        let bytes = unsafe { std::slice::from_raw_parts(slots.as_ptr() as *const u8, byte_len) };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for s in slots {
+            out.u32(s.player_id)
+                .u32(s.conn_id)
+                .f32(s.x)
+                .f32(s.y)
+                .f32(s.dx)
+                .f32(s.dy)
+                .u32(s.move_seq)
+                .u32(s.next_event)
+                .u32(s.last_use_tick)
+                .u8(s.alive)
+                .u8(s.state)
+                .u8(s.layer)
+                .u8(s.boat_lv)
+                .i8(s.bob_x)
+                .i8(s.bob_y)
+                .u8(0)
+                .u8(0);
+        }
+    }
+    out
+}
+
+#[inline]
+pub fn unpack_slots_blob(blob: &[u8]) -> Vec<SlotKin> {
+    let count = blob.len() / SLOT_KIN_BYTES;
+    let mut slots = vec![SlotKin::default(); count];
+    #[cfg(target_endian = "little")]
+    if count > 0 {
+        // SAFETY: SlotKin is #[repr(C)] with plain numeric fields and size 44.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(slots.as_mut_ptr() as *mut u8, count * SLOT_KIN_BYTES)
+        };
+        dst.copy_from_slice(&blob[..count * SLOT_KIN_BYTES]);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut r = Rd::new(blob);
+        for s in &mut slots {
+            s.player_id = r.u32().unwrap_or(0);
+            s.conn_id = r.u32().unwrap_or(0);
+            s.x = r.f32().unwrap_or(0.0);
+            s.y = r.f32().unwrap_or(0.0);
+            s.dx = r.f32().unwrap_or(0.0);
+            s.dy = r.f32().unwrap_or(0.0);
+            s.move_seq = r.u32().unwrap_or(0);
+            s.next_event = r.u32().unwrap_or(NONE);
+            s.last_use_tick = r.u32().unwrap_or(NONE);
+            s.alive = r.u8().unwrap_or(0);
+            s.state = r.u8().unwrap_or(0);
+            s.layer = r.u8().unwrap_or(0);
+            s.boat_lv = r.u8().unwrap_or(0);
+            s.bob_x = r.i8().unwrap_or(0);
+            s.bob_y = r.i8().unwrap_or(0);
+            let _ = r.u8();
+            let _ = r.u8();
+        }
+    }
+    slots
+}
+
+#[inline]
+pub fn pack_stock_blob(stock: &[f32]) -> Vec<u8> {
+    let byte_len = stock.len() * 4;
+    let mut out = Vec::with_capacity(byte_len);
+    #[cfg(target_endian = "little")]
+    {
+        let bytes = unsafe { std::slice::from_raw_parts(stock.as_ptr() as *const u8, byte_len) };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &v in stock {
+            out.f32(v);
+        }
+    }
+    out
+}
+
+#[inline]
+pub fn unpack_stock_blob(blob: &[u8]) -> Vec<f32> {
+    if blob.len() != STOCK_LEN * 4 {
+        return vec![1.0; STOCK_LEN];
+    }
+    let mut stock = vec![1.0f32; STOCK_LEN];
+    #[cfg(target_endian = "little")]
+    {
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(stock.as_mut_ptr() as *mut u8, STOCK_LEN * 4) };
+        dst.copy_from_slice(blob);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut r = Rd::new(blob);
+        for v in &mut stock {
+            *v = r.f32().unwrap_or(1.0);
+        }
+    }
+    stock
+}
+
+/// In-memory hot kinematics state (synced with `world_kinematics` every tick).
+#[derive(Clone, Debug, Default)]
+pub struct KinState {
+    pub slots: Vec<SlotKin>,
+    pub free_slots: Vec<u32>,
+}
 
 // ------------------------------------------------------------------ SpacetimeDB Types
 
@@ -123,6 +302,7 @@ pub struct PendingConn {
 // ------------------------------------------------------------------ SpacetimeDB Tables
 
 /// Singleton world state (PK id = 0). Private.
+/// Kept ultra-compact (~200 bytes) by moving the 40 KB fish stock grid to `world_stock`.
 #[table(accessor = world_state)]
 #[derive(Clone, Debug)]
 pub struct WorldState {
@@ -133,6 +313,8 @@ pub struct WorldState {
     pub tick: u32,
     pub next_player_id: u32,
     pub online: u32,
+    pub active_casts: u32,
+    pub stock_depleted: bool,
     // Hotspot (SplitMix64 state + current period/pos)
     pub hotspot_rng: u64,
     pub hotspot_k: u64,
@@ -151,12 +333,21 @@ pub struct WorldState {
     pub zf1_y: f32,
     pub zf1_end: u32,
     pub zf1_next: u32,
-    // World grids & records
+    // World records & cached S_WORLD
     pub world_dirty: bool,
     pub server_best: Vec<u32>,
-    pub stock: Vec<f32>,
     pub last_world: Vec<u8>,
     pub pending_conns: Vec<PendingConn>,
+}
+
+/// Singleton fish stock grid (PK id = 0). Private.
+/// Only persisted on ticks where stock changes (catch or regrowth).
+#[table(accessor = world_stock)]
+#[derive(Clone, Debug)]
+pub struct WorldStock {
+    #[primary_key]
+    pub id: u8,
+    pub cells: Vec<u8>, // 10_000 x f32 LE = 40_000 bytes
 }
 
 /// Singleton immutable terrain map loaded via `init_world` (PK id = 0). Private.
@@ -171,25 +362,13 @@ pub struct TerrainData {
 }
 
 /// Singleton hot per-slot kinematics (PK id = 0). Private.
+/// Stored as a single packed `Vec<u8>` blob (44 B/slot) for single-memcpy BSATN.
 #[table(accessor = world_kinematics)]
 #[derive(Clone, Debug)]
 pub struct WorldKinematics {
     #[primary_key]
     pub id: u8,
-    pub alive: Vec<u8>,
-    pub player_ids: Vec<u32>,
-    pub conn_ids: Vec<u32>,
-    pub xs: Vec<f32>,
-    pub ys: Vec<f32>,
-    pub dxs: Vec<f32>,
-    pub dys: Vec<f32>,
-    pub move_seqs: Vec<u32>,
-    pub states: Vec<u8>,
-    pub layers: Vec<u8>,
-    pub boat_lvs: Vec<u8>,
-    pub bob_xs: Vec<i8>,
-    pub bob_ys: Vec<i8>,
-    pub next_events: Vec<u32>,
+    pub slots_blob: Vec<u8>,
     pub free_slots: Vec<u32>,
 }
 
@@ -235,25 +414,29 @@ pub struct TickOutput {
     pub kills: Vec<u32>,
 }
 
-// ------------------------------------------------------------------ WASM Caches
+// ------------------------------------------------------------------ Self-Healing WASM Caches
 
-struct ConnSlotCache {
+struct HotCache {
     last_tick: u32,
-    map: HashMap<u32, usize>,
+    kin: KinState,
+    conn_slot: HashMap<u32, usize>,
+    stock: Vec<f32>,
 }
 
-impl Default for ConnSlotCache {
+impl Default for HotCache {
     fn default() -> Self {
-        ConnSlotCache {
+        HotCache {
             last_tick: u32::MAX,
-            map: HashMap::new(),
+            kin: KinState::default(),
+            conn_slot: HashMap::new(),
+            stock: Vec::new(),
         }
     }
 }
 
 thread_local! {
     static TERRAIN_CACHE: RefCell<Option<TerrainMap>> = const { RefCell::new(None) };
-    static CONN_SLOT_CACHE: RefCell<ConnSlotCache> = RefCell::new(ConnSlotCache::default());
+    static HOT_CACHE: RefCell<HotCache> = RefCell::new(HotCache::default());
 }
 
 // ------------------------------------------------------------------ Default Builders
@@ -266,6 +449,8 @@ pub fn default_world_state() -> WorldState {
         tick: 0,
         next_player_id: 1,
         online: 0,
+        active_casts: 0,
+        stock_depleted: false,
         hotspot_rng: 0,
         hotspot_k: 0,
         hotspot_x: 0.0,
@@ -283,7 +468,6 @@ pub fn default_world_state() -> WorldState {
         zf1_next: 0,
         world_dirty: true,
         server_best: Vec::new(),
-        stock: Vec::new(),
         last_world: Vec::new(),
         pending_conns: Vec::new(),
     }
@@ -292,20 +476,7 @@ pub fn default_world_state() -> WorldState {
 pub fn default_world_kinematics() -> WorldKinematics {
     WorldKinematics {
         id: 0,
-        alive: Vec::new(),
-        player_ids: Vec::new(),
-        conn_ids: Vec::new(),
-        xs: Vec::new(),
-        ys: Vec::new(),
-        dxs: Vec::new(),
-        dys: Vec::new(),
-        move_seqs: Vec::new(),
-        states: Vec::new(),
-        layers: Vec::new(),
-        boat_lvs: Vec::new(),
-        bob_xs: Vec::new(),
-        bob_ys: Vec::new(),
-        next_events: Vec::new(),
+        slots_blob: Vec::new(),
         free_slots: Vec::new(),
     }
 }
@@ -328,6 +499,8 @@ pub fn build_initialized_world(
         tick: 0,
         next_player_id: 1,
         online: 0,
+        active_casts: 0,
+        stock_depleted: false,
         hotspot_rng: big.rng.0,
         hotspot_k: big.k,
         hotspot_x: big.x,
@@ -345,7 +518,6 @@ pub fn build_initialized_world(
         zf1_next,
         world_dirty: true,
         server_best: vec![0; g.species.len()],
-        stock: vec![1.0; STOCK_GRID * STOCK_GRID],
         last_world: Vec::new(),
         pending_conns: Vec::new(),
     }
@@ -388,6 +560,12 @@ pub fn init(ctx: &ReducerContext) {
     if ctx.db.world_state().id().find(0).is_none() {
         ctx.db.world_state().insert(default_world_state());
     }
+    if ctx.db.world_stock().id().find(0).is_none() {
+        ctx.db.world_stock().insert(WorldStock {
+            id: 0,
+            cells: Vec::new(),
+        });
+    }
     if ctx.db.terrain_data().id().find(0).is_none() {
         ctx.db.terrain_data().insert(TerrainData {
             id: 0,
@@ -397,7 +575,9 @@ pub fn init(ctx: &ReducerContext) {
         });
     }
     if ctx.db.world_kinematics().id().find(0).is_none() {
-        ctx.db.world_kinematics().insert(default_world_kinematics());
+        ctx.db
+            .world_kinematics()
+            .insert(default_world_kinematics());
     }
 }
 
@@ -418,7 +598,6 @@ pub fn init_world(
         "terrain_cells must have length {expected}"
     );
 
-    // Clear all existing player profiles
     let existing_ids: Vec<u32> = ctx.db.player_profile().iter().map(|p| p.player_id).collect();
     for pid in existing_ids {
         ctx.db.player_profile().player_id().delete(pid);
@@ -437,6 +616,17 @@ pub fn init_world(
         ctx.db.terrain_data().insert(td);
     }
 
+    let stock = vec![1.0f32; STOCK_LEN];
+    let ws_stock = WorldStock {
+        id: 0,
+        cells: pack_stock_blob(&stock),
+    };
+    if ctx.db.world_stock().id().find(0).is_some() {
+        ctx.db.world_stock().id().update(ws_stock);
+    } else {
+        ctx.db.world_stock().insert(ws_stock);
+    }
+
     let ws = build_initialized_world(hotspot_seed, rng_salt, &map, dev_cheats);
     if ctx.db.world_state().id().find(0).is_some() {
         ctx.db.world_state().id().update(ws);
@@ -452,9 +642,11 @@ pub fn init_world(
     }
 
     TERRAIN_CACHE.with(|c| *c.borrow_mut() = Some(map));
-    CONN_SLOT_CACHE.with(|c| {
+    HOT_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        cache.map.clear();
+        cache.kin = KinState::default();
+        cache.conn_slot.clear();
+        cache.stock = stock;
         cache.last_tick = 0;
     });
 }
@@ -469,14 +661,7 @@ pub fn step_tick(ctx: &ReducerContext, inputs: Vec<u8>) {
         .expect("world_state missing");
     assert!(ws.initialized, "init_world must be called before step_tick");
 
-    let mut kin = ctx
-        .db
-        .world_kinematics()
-        .id()
-        .find(0)
-        .expect("world_kinematics missing");
-
-    // Load cached immutable terrain map (lazily populated from terrain_data if WASM reloaded)
+    // Lazily load immutable terrain map if WASM reloaded
     TERRAIN_CACHE.with(|tcache| {
         if tcache.borrow().is_none() {
             let td = ctx
@@ -493,67 +678,108 @@ pub fn step_tick(ctx: &ReducerContext, inputs: Vec<u8>) {
         }
     });
 
-    let output = TERRAIN_CACHE.with(|tcache| {
+    let (output, kin_row, stock_row_opt) = TERRAIN_CACHE.with(|tcache| {
         let map_ref = tcache.borrow();
         let map = map_ref.as_ref().unwrap();
-        CONN_SLOT_CACHE.with(|ccache| {
-            let mut cache = ccache.borrow_mut();
-            if cache.last_tick != ws.tick {
-                cache.map.clear();
-                for slot in 0..kin.alive.len() {
-                    if kin.alive[slot] != 0 {
-                        cache.map.insert(kin.conn_ids[slot], slot);
+        HOT_CACHE.with(|hcache| {
+            let mut cache = hcache.borrow_mut();
+            let cache_ref = &mut *cache;
+            // Self-healing reload from authoritative SpacetimeDB tables if WASM restarted
+            if cache_ref.last_tick != ws.tick {
+                let wk = ctx
+                    .db
+                    .world_kinematics()
+                    .id()
+                    .find(0)
+                    .expect("world_kinematics missing");
+                cache_ref.kin.slots = unpack_slots_blob(&wk.slots_blob);
+                cache_ref.kin.free_slots = wk.free_slots;
+                cache_ref.conn_slot.clear();
+                for (slot, sk) in cache_ref.kin.slots.iter().enumerate() {
+                    if sk.alive != 0 {
+                        cache_ref.conn_slot.insert(sk.conn_id, slot);
                     }
                 }
+                let st = ctx
+                    .db
+                    .world_stock()
+                    .id()
+                    .find(0)
+                    .expect("world_stock missing");
+                cache_ref.stock = unpack_stock_blob(&st.cells);
             }
+
             let mut store = DbProfileStore(ctx);
-            let out = execute_tick_with_cache(
+            let (out, stock_dirty) = execute_tick_with_cache(
                 &mut ws,
-                &mut kin,
+                &mut cache_ref.kin,
+                &mut cache_ref.stock,
                 map,
                 &mut store,
-                &mut cache.map,
+                &mut cache_ref.conn_slot,
                 &inputs,
             );
-            cache.last_tick = ws.tick;
-            out
+            cache_ref.last_tick = ws.tick;
+
+            let kin_row = WorldKinematics {
+                id: 0,
+                slots_blob: pack_slots_blob(&cache_ref.kin.slots),
+                free_slots: cache_ref.kin.free_slots.clone(),
+            };
+            let stock_row_opt = if stock_dirty {
+                Some(WorldStock {
+                    id: 0,
+                    cells: pack_stock_blob(&cache_ref.stock),
+                })
+            } else {
+                None
+            };
+            (out, kin_row, stock_row_opt)
         })
     });
 
     ctx.db.world_state().id().update(ws);
-    ctx.db.world_kinematics().id().update(kin);
+    ctx.db.world_kinematics().id().update(kin_row);
+    if let Some(stock_row) = stock_row_opt {
+        ctx.db.world_stock().id().update(stock_row);
+    }
     ctx.db.tick_output().insert(output);
 }
 
 // ------------------------------------------------------------------ Core Tick Engine
 
-/// Execute one authoritative 20 Hz tick (also callable directly from native tests).
+/// Execute one authoritative 20 Hz tick (callable directly from native tests).
 pub fn execute_tick(
     ws: &mut WorldState,
-    kin: &mut WorldKinematics,
+    kin: &mut KinState,
+    stock: &mut [f32],
     map: &TerrainMap,
     store: &mut dyn ProfileStore,
     inputs: &[u8],
 ) -> TickOutput {
     let mut conn_slot = HashMap::with_capacity(ws.online as usize);
-    for slot in 0..kin.alive.len() {
-        if kin.alive[slot] != 0 {
-            conn_slot.insert(kin.conn_ids[slot], slot);
+    for (slot, sk) in kin.slots.iter().enumerate() {
+        if sk.alive != 0 {
+            conn_slot.insert(sk.conn_id, slot);
         }
     }
-    execute_tick_with_cache(ws, kin, map, store, &mut conn_slot, inputs)
+    let (out, _stock_dirty) =
+        execute_tick_with_cache(ws, kin, stock, map, store, &mut conn_slot, inputs);
+    out
 }
 
 struct TickRunner<'a> {
     ws: &'a mut WorldState,
-    kin: &'a mut WorldKinematics,
+    kin: &'a mut KinState,
+    stock: &'a mut [f32],
+    stock_dirty: bool,
     map: &'a TerrainMap,
     store: &'a mut dyn ProfileStore,
     conn_slot: &'a mut HashMap<u32, usize>,
     rng: SplitMix64,
-    // Per-tick output accumulators
-    unicast_order: Vec<u32>,
-    unicast_map: HashMap<u32, Vec<u8>>,
+    // Per-tick flat output accumulators (zero per-player HashMap/Vec allocs)
+    frame_scratch: Vec<u8>,
+    unicast: Vec<u8>,
     broadcast: Vec<u8>,
     joins: Vec<(u32, u32, u32, String)>,
     leaves: Vec<u32>,
@@ -564,22 +790,25 @@ struct TickRunner<'a> {
 
 fn execute_tick_with_cache(
     ws: &mut WorldState,
-    kin: &mut WorldKinematics,
+    kin: &mut KinState,
+    stock: &mut [f32],
     map: &TerrainMap,
     store: &mut dyn ProfileStore,
     conn_slot: &mut HashMap<u32, usize>,
     inputs: &[u8],
-) -> TickOutput {
+) -> (TickOutput, bool) {
     let sim_rng = SplitMix64(ws.sim_rng);
     let mut r = TickRunner {
         ws,
         kin,
+        stock,
+        stock_dirty: false,
         map,
         store,
         conn_slot,
         rng: sim_rng,
-        unicast_order: Vec::new(),
-        unicast_map: HashMap::new(),
+        frame_scratch: Vec::with_capacity(256),
+        unicast: Vec::with_capacity(1024),
         broadcast: Vec::new(),
         joins: Vec::new(),
         leaves: Vec::new(),
@@ -604,23 +833,23 @@ fn execute_tick_with_cache(
     let tick = r.ws.tick;
     let online = r.ws.online;
 
-    let max_slots = r.kin.alive.len() as u32;
+    let max_slots = r.kin.slots.len() as u32;
     let mut snapshot = Vec::with_capacity(8 + online as usize * SNAPSHOT_RECORD_BYTES);
     snapshot.u32(max_slots).u32(online);
-    for slot in 0..r.kin.alive.len() {
-        if r.kin.alive[slot] != 0 {
+    for (slot, sk) in r.kin.slots.iter().enumerate() {
+        if sk.alive != 0 {
             push_snapshot_record(
                 &mut snapshot,
                 slot as u32,
-                r.kin.player_ids[slot],
-                r.kin.conn_ids[slot],
-                r.kin.xs[slot],
-                r.kin.ys[slot],
-                r.kin.move_seqs[slot],
-                r.kin.states[slot],
-                r.kin.layers[slot],
-                r.kin.bob_xs[slot],
-                r.kin.bob_ys[slot],
+                sk.player_id,
+                sk.conn_id,
+                sk.x,
+                sk.y,
+                sk.move_seq,
+                sk.state,
+                sk.layer,
+                sk.bob_x,
+                sk.bob_y,
             );
         }
     }
@@ -630,20 +859,19 @@ fn execute_tick_with_cache(
         push_join(&mut joins_buf, *slot, *pid, *cid, name);
     }
 
-    let mut unicast_buf = Vec::new();
-    for slot in &r.unicast_order {
-        if let Some(bytes) = r.unicast_map.get(slot) {
-            if !bytes.is_empty() {
-                push_unicast(&mut unicast_buf, *slot, bytes);
-            }
-        }
-    }
+    // If any slots left this tick, strip any unicast records emitted for dead slots
+    let unicast_buf = if r.leaves.is_empty() || r.unicast.is_empty() {
+        r.unicast
+    } else {
+        filter_unicast_for_alive(&r.unicast, &r.kin.slots)
+    };
 
     let mut chats_buf = Vec::new();
     for (slot, text) in &r.chats {
         push_chat(&mut chats_buf, *slot, text);
     }
 
+    let stock_dirty = r.stock_dirty;
     let output = TickOutput {
         tick,
         online,
@@ -659,32 +887,51 @@ fn execute_tick_with_cache(
     // 6. Increment tick at the END of step_tick
     r.ws.tick += 1;
 
-    output
+    (output, stock_dirty)
+}
+
+fn filter_unicast_for_alive(unicast: &[u8], slots: &[SlotKin]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(unicast.len());
+    let mut r = Rd::new(unicast);
+    while !r.done() {
+        let Some(slot) = r.u32() else { break };
+        let Some(len) = r.u32() else { break };
+        let Some(bytes) = r.take(len as usize) else {
+            break;
+        };
+        if slots.get(slot as usize).is_some_and(|s| s.alive != 0) {
+            push_unicast(&mut out, slot, bytes);
+        }
+    }
+    out
 }
 
 impl TickRunner<'_> {
     // ------------------------------------------------------------ unicast helpers
 
-    fn unicast_buf(&mut self, slot: usize) -> &mut Vec<u8> {
-        let s = slot as u32;
-        if !self.unicast_map.contains_key(&s) {
-            self.unicast_order.push(s);
+    #[inline]
+    fn emit_unicast(&mut self, slot: usize, f: impl FnOnce(&mut Vec<u8>)) {
+        self.frame_scratch.clear();
+        f(&mut self.frame_scratch);
+        if !self.frame_scratch.is_empty() {
+            push_unicast(&mut self.unicast, slot as u32, &self.frame_scratch);
         }
-        self.unicast_map.entry(s).or_default()
     }
 
     fn reject(&mut self, slot: usize, op: u8, reason: u8) {
-        let ev = self.unicast_buf(slot);
-        let a = begin(ev, S_REJECT);
-        ev.u8(op).u8(reason);
-        end(ev, a);
+        self.emit_unicast(slot, |ev| {
+            let a = begin(ev, S_REJECT);
+            ev.u8(op).u8(reason);
+            end(ev, a);
+        });
     }
 
     fn fish_event(&mut self, slot: usize, f: impl FnOnce(&mut Vec<u8>)) {
-        let ev = self.unicast_buf(slot);
-        let a = begin(ev, S_FISH);
-        f(ev);
-        end(ev, a);
+        self.emit_unicast(slot, |ev| {
+            let a = begin(ev, S_FISH);
+            f(ev);
+            end(ev, a);
+        });
     }
 
     fn send_wallet(
@@ -695,41 +942,42 @@ impl TickRunner<'_> {
         extra: impl FnOnce(&mut Vec<u8>),
     ) {
         let g = game();
-        let vessel = state_vessel(self.kin.states[slot]);
-        let ev = self.unicast_buf(slot);
-        let a = begin(ev, S_WALLET);
-        ev.u64(p.cents)
-            .u8(p.cooler.len() as u8)
-            .u8(g.boats[p.boat_level as usize].cooler)
-            .u8(p.boat_level)
-            .u8(vessel);
-        for i in 0..3 {
-            ev.u16(p.boxes_bought[i] as u16);
-        }
-        for i in 0..3 {
-            ev.u8(p.since_epic[i].min(255) as u8);
-        }
-        for i in 0..3 {
-            ev.u8(p.since_leg[i].min(255) as u8);
-        }
-        for i in 0..NUM_STATS {
-            ev.f64(p.stats[i]);
-        }
-        ev.u32(p.dex_mask);
-        match &p.pending_box {
-            Some(pb) => {
-                ev.u8(1).u8(pb.tier);
-                for c in &pb.cards {
-                    ev.u8(c.stat).u8(c.rarity).f64(c.boost);
+        let vessel = state_vessel(self.kin.slots[slot].state);
+        self.emit_unicast(slot, |ev| {
+            let a = begin(ev, S_WALLET);
+            ev.u64(p.cents)
+                .u8(p.cooler.len() as u8)
+                .u8(g.boats[p.boat_level as usize].cooler)
+                .u8(p.boat_level)
+                .u8(vessel);
+            for i in 0..3 {
+                ev.u16(p.boxes_bought[i] as u16);
+            }
+            for i in 0..3 {
+                ev.u8(p.since_epic[i].min(255) as u8);
+            }
+            for i in 0..3 {
+                ev.u8(p.since_leg[i].min(255) as u8);
+            }
+            for i in 0..NUM_STATS {
+                ev.f64(p.stats[i]);
+            }
+            ev.u32(p.dex_mask);
+            match &p.pending_box {
+                Some(pb) => {
+                    ev.u8(1).u8(pb.tier);
+                    for c in &pb.cards {
+                        ev.u8(c.stat).u8(c.rarity).f64(c.boost);
+                    }
+                }
+                None => {
+                    ev.u8(0);
                 }
             }
-            None => {
-                ev.u8(0);
-            }
-        }
-        ev.u8(kind);
-        extra(ev);
-        end(ev, a);
+            ev.u8(kind);
+            extra(ev);
+            end(ev, a);
+        });
     }
 
     fn feed(
@@ -754,30 +1002,37 @@ impl TickRunner<'_> {
         end(b, a);
     }
 
+    #[inline]
     fn set_activity(&mut self, slot: usize, act: u8) {
-        let v = state_vessel(self.kin.states[slot]);
-        self.kin.states[slot] = pack_state(v, act);
+        let v = state_vessel(self.kin.slots[slot].state);
+        self.kin.slots[slot].state = pack_state(v, act);
     }
 
+    #[inline]
     fn update_vessel(&mut self, slot: usize) {
-        let vessel = terrain::vessel_of_layer(self.kin.layers[slot]);
-        let act = state_act(self.kin.states[slot]);
-        self.kin.states[slot] = pack_state(vessel, act);
+        let vessel = terrain::vessel_of_layer(self.kin.slots[slot].layer);
+        let act = state_act(self.kin.slots[slot].state);
+        self.kin.slots[slot].state = pack_state(vessel, act);
     }
 
+    #[inline]
     fn fishing_level(&self, slot: usize) -> u8 {
-        if self.kin.layers[slot] != terrain::LAYER_FOOT {
-            self.kin.layers[slot] - terrain::LAYER_SKIFF
+        let layer = self.kin.slots[slot].layer;
+        if layer != terrain::LAYER_FOOT {
+            layer - terrain::LAYER_SKIFF
         } else {
             0
         }
     }
 
     fn clear_cast(&mut self, slot: usize, p: &mut PlayerProfile) {
-        p.cast = None;
-        self.kin.next_events[slot] = NONE;
-        self.kin.bob_xs[slot] = 0;
-        self.kin.bob_ys[slot] = 0;
+        if p.cast.take().is_some() {
+            self.ws.active_casts = self.ws.active_casts.saturating_sub(1);
+        }
+        let sk = &mut self.kin.slots[slot];
+        sk.next_event = NONE;
+        sk.bob_x = 0;
+        sk.bob_y = 0;
         self.set_activity(slot, ACT_IDLE);
     }
 
@@ -794,13 +1049,10 @@ impl TickRunner<'_> {
     }
 
     fn at_town(&self, slot: usize) -> bool {
-        state_vessel(self.kin.states[slot]) == terrain::VESSEL_FOOT
-            && terrain::near_building(
-                self.kin.xs[slot] as f64,
-                self.kin.ys[slot] as f64,
-                game().world.interact_radius,
-            )
-            .is_some()
+        let sk = &self.kin.slots[slot];
+        state_vessel(sk.state) == terrain::VESSEL_FOOT
+            && terrain::near_building(sk.x as f64, sk.y as f64, game().world.interact_radius)
+                .is_some()
     }
 
     fn sell_all(p: &mut PlayerProfile) -> Option<(u16, u64)> {
@@ -838,28 +1090,14 @@ impl TickRunner<'_> {
         let slot = match self.kin.free_slots.pop() {
             Some(s) => s as usize,
             None => {
-                self.kin.alive.push(0);
-                self.kin.player_ids.push(0);
-                self.kin.conn_ids.push(0);
-                self.kin.xs.push(0.0);
-                self.kin.ys.push(0.0);
-                self.kin.dxs.push(0.0);
-                self.kin.dys.push(0.0);
-                self.kin.move_seqs.push(0);
-                self.kin.states.push(0);
-                self.kin.layers.push(0);
-                self.kin.boat_lvs.push(0);
-                self.kin.bob_xs.push(0);
-                self.kin.bob_ys.push(0);
-                self.kin.next_events.push(NONE);
-                self.kin.alive.len() - 1
+                self.kin.slots.push(SlotKin::default());
+                self.kin.slots.len() - 1
             }
         };
         let id = self.ws.next_player_id;
         self.ws.next_player_id += 1;
         let name = clean_name(raw_name, id);
 
-        // Spawn on the beach on a cell allowing layer 0
         let (mut x, mut y) = (0.0, 0.0);
         for _ in 0..64 {
             y = 200.0 + self.rng.f64() * 9600.0;
@@ -876,20 +1114,25 @@ impl TickRunner<'_> {
             }
         }
 
-        self.kin.alive[slot] = 1;
-        self.kin.player_ids[slot] = id;
-        self.kin.conn_ids[slot] = conn_id;
-        self.kin.xs[slot] = x as f32;
-        self.kin.ys[slot] = y as f32;
-        self.kin.dxs[slot] = 0.0;
-        self.kin.dys[slot] = 0.0;
-        self.kin.move_seqs[slot] = 0;
-        self.kin.states[slot] = pack_state(terrain::VESSEL_FOOT, ACT_IDLE);
-        self.kin.layers[slot] = terrain::LAYER_FOOT;
-        self.kin.boat_lvs[slot] = 0;
-        self.kin.bob_xs[slot] = 0;
-        self.kin.bob_ys[slot] = 0;
-        self.kin.next_events[slot] = NONE;
+        self.kin.slots[slot] = SlotKin {
+            player_id: id,
+            conn_id,
+            x: x as f32,
+            y: y as f32,
+            dx: 0.0,
+            dy: 0.0,
+            move_seq: 0,
+            next_event: NONE,
+            last_use_tick: NONE,
+            alive: 1,
+            state: pack_state(terrain::VESSEL_FOOT, ACT_IDLE),
+            layer: terrain::LAYER_FOOT,
+            boat_lv: 0,
+            bob_x: 0,
+            bob_y: 0,
+            _pad0: 0,
+            _pad1: 0,
+        };
 
         let profile = PlayerProfile {
             player_id: id,
@@ -923,8 +1166,7 @@ impl TickRunner<'_> {
         let hy = self.ws.hotspot_y as f32;
         let hrad = core_cfg().hotspot.radius as f32;
 
-        {
-            let ev = self.unicast_buf(slot);
+        self.emit_unicast(slot, |ev| {
             let a = begin(ev, S_WELCOME);
             ev.u32(id).u32(tick).f32(x as f32).f32(y as f32).str(&name);
             end(ev, a);
@@ -932,38 +1174,34 @@ impl TickRunner<'_> {
             let a = begin(ev, S_HOTSPOT);
             ev.u32(tick).f32(hx).f32(hy).f32(hrad);
             end(ev, a);
-        }
+        });
 
         self.send_wallet(slot, &profile, W_UPDATE, |_| {});
 
         if !self.ws.last_world.is_empty() {
-            let lw = self.ws.last_world.clone();
-            self.unicast_buf(slot).extend_from_slice(&lw);
+            push_unicast(&mut self.unicast, slot as u32, &self.ws.last_world);
         }
 
         self.store.insert(profile);
     }
 
     fn remove_player(&mut self, slot: usize) {
-        let pid = self.kin.player_ids[slot];
-        let cid = self.kin.conn_ids[slot];
+        let sk = &mut self.kin.slots[slot];
+        let pid = sk.player_id;
+        let cid = sk.conn_id;
+        let was_casting = state_act(sk.state) != ACT_IDLE;
+        *sk = SlotKin::default();
         self.conn_slot.remove(&cid);
         if pid != 0 {
             self.store.delete_by_player_id(pid);
         }
-        self.kin.alive[slot] = 0;
-        self.kin.player_ids[slot] = 0;
-        self.kin.conn_ids[slot] = 0;
-        self.kin.dxs[slot] = 0.0;
-        self.kin.dys[slot] = 0.0;
-        self.kin.bob_xs[slot] = 0;
-        self.kin.bob_ys[slot] = 0;
-        self.kin.next_events[slot] = NONE;
+        if was_casting {
+            self.ws.active_casts = self.ws.active_casts.saturating_sub(1);
+        }
         self.kin.free_slots.push(slot as u32);
         self.ws.online = self.ws.online.saturating_sub(1);
 
         let s = slot as u32;
-        self.unicast_map.remove(&s);
         self.joins.retain(|j| j.0 != s);
         self.chats.retain(|c| c.0 != s);
         self.chatted_slots.remove(&s);
@@ -1048,7 +1286,6 @@ impl TickRunner<'_> {
                         _ => {}
                     }
                 } else if self.remove_pending(conn_id) {
-                    // Anything before HELLO is a protocol error
                     self.kills.push(conn_id);
                 }
             }
@@ -1056,7 +1293,7 @@ impl TickRunner<'_> {
     }
 
     fn sweep_pending(&mut self) {
-        if self.ws.tick % TICK_HZ != 0 {
+        if self.ws.tick % TICK_HZ != 0 || self.ws.pending_conns.is_empty() {
             return;
         }
         let tick = self.ws.tick;
@@ -1072,14 +1309,16 @@ impl TickRunner<'_> {
 
     // ------------------------------------------------------------ action handlers
 
+    #[inline]
     fn on_move(&mut self, slot: usize, seq: u32, dx: f32, dy: f32) {
         let dir = unit_dir(dx, dy);
-        self.kin.move_seqs[slot] = seq;
-        self.kin.dxs[slot] = dir.0;
-        self.kin.dys[slot] = dir.1;
-        // Fast path: only load PlayerProfile if actually moving while casting
-        if dir != (0.0, 0.0) && state_act(self.kin.states[slot]) != ACT_IDLE {
-            let pid = self.kin.player_ids[slot];
+        let sk = &mut self.kin.slots[slot];
+        sk.move_seq = seq;
+        sk.dx = dir.0;
+        sk.dy = dir.1;
+        // Fast path: movement-only players never touch player_profile
+        if dir != (0.0, 0.0) && state_act(sk.state) != ACT_IDLE {
+            let pid = sk.player_id;
             if let Some(mut p) = self.store.get_by_player_id(pid) {
                 if p.cast.is_some() {
                     self.escape(slot, &mut p, ESC_MOVED);
@@ -1092,42 +1331,45 @@ impl TickRunner<'_> {
     fn on_use(&mut self, slot: usize, seq: u32) {
         let c = core_cfg();
         let tick = self.ws.tick;
-        let pid = self.kin.player_ids[slot];
-        let mut p = self.store.get_by_player_id(pid).unwrap();
-        if p.last_use_tick != NONE && tick.wrapping_sub(p.last_use_tick) < c.use_.cooldown_ticks {
+        // Hot cooldown check before touching player_profile
+        let last_use = self.kin.slots[slot].last_use_tick;
+        if last_use != NONE && tick.wrapping_sub(last_use) < c.use_.cooldown_ticks {
             return self.reject(slot, C_USE, R_TOO_SOON);
         }
+        self.kin.slots[slot].last_use_tick = tick;
+        let pid = self.kin.slots[slot].player_id;
+        let mut p = self.store.get_by_player_id(pid).unwrap();
         p.last_use_tick = tick;
         let i = c.roll(self.rng.f64());
         let reward = c.use_.outcomes[i].reward;
         p.cents += reward;
         p.use_total += reward;
         let total = p.use_total;
-        {
-            let ev = self.unicast_buf(slot);
+        self.emit_unicast(slot, |ev| {
             let a = begin(ev, S_RESULT);
             ev.u32(seq).u16(i as u16).u64(total);
             end(ev, a);
-        }
+        });
         self.send_wallet(slot, &p, W_UPDATE, |_| {});
         self.store.update(p);
     }
 
     fn on_layer(&mut self, slot: usize, layer: u8) {
+        let sk = self.kin.slots[slot];
         // Core terrain check FIRST -> REJECT 16
-        if !self.map.allowed_at(self.kin.xs[slot], self.kin.ys[slot], layer) {
+        if !self.map.allowed_at(sk.x, sk.y, layer) {
             return self.reject(slot, C_LAYER, R_LAYER);
         }
         // Locked-layer check SECOND -> REJECT 17
-        if !self.map.is_free(layer) && layer > terrain::boat_layer(self.kin.boat_lvs[slot]) {
+        if !self.map.is_free(layer) && layer > terrain::boat_layer(sk.boat_lv) {
             return self.reject(slot, C_LAYER, R_LAYER_LOCKED);
         }
-        let old = self.kin.layers[slot];
+        let old = sk.layer;
         if layer == old {
             return;
         }
-        self.kin.layers[slot] = layer;
-        let pid = self.kin.player_ids[slot];
+        self.kin.slots[slot].layer = layer;
+        let pid = sk.player_id;
         let mut p = self.store.get_by_player_id(pid).unwrap();
         let mut dirty = false;
         if p.cast.is_some() {
@@ -1153,11 +1395,11 @@ impl TickRunner<'_> {
     fn on_cast(&mut self, slot: usize, x: f32, y: f32) {
         let g = game();
         let tick = self.ws.tick;
-        let (px, py) = (self.kin.xs[slot], self.kin.ys[slot]);
-        let moving = self.kin.dxs[slot] != 0.0 || self.kin.dys[slot] != 0.0;
+        let sk = self.kin.slots[slot];
+        let (px, py) = (sk.x, sk.y);
+        let moving = sk.dx != 0.0 || sk.dy != 0.0;
         let level = self.fishing_level(slot);
-        let pid = self.kin.player_ids[slot];
-        let mut p = self.store.get_by_player_id(pid).unwrap();
+        let mut p = self.store.get_by_player_id(sk.player_id).unwrap();
         let err = if p.cast.is_some() || moving {
             Some(R_BAD_STATE)
         } else if p.cooler.len() >= g.boats[p.boat_level as usize].cooler as usize {
@@ -1182,7 +1424,6 @@ impl TickRunner<'_> {
         let luck = p.eff[STAT_LUCK];
         let bite_eff = p.eff[STAT_BITE];
 
-        // Species: Efraimidis-Spirakis weighted pick
         let mut best = (f64::INFINITY, 0u16);
         for s in g.species_in_zone(zone) {
             let w = rules::species_weight(s, luck, frenzy);
@@ -1200,7 +1441,7 @@ impl TickRunner<'_> {
         let delay = rules::bite_delay_s(
             self.rng.f64(),
             bite_eff,
-            self.ws.stock[cell] as f64,
+            self.stock[cell] as f64,
             frenzy,
             structure,
         );
@@ -1238,16 +1479,19 @@ impl TickRunner<'_> {
             params: None,
             fight_start: 0,
         };
-        self.kin.next_events[slot] = if n_nib > 0 {
+        let next_ev = if n_nib > 0 {
             nib[0].min(bite_tick)
         } else {
             bite_tick
         };
         p.cast = Some(cast);
         self.store.update(p);
+        self.ws.active_casts += 1;
 
-        self.kin.bob_xs[slot] = (x - px).round().clamp(-127.0, 127.0) as i8;
-        self.kin.bob_ys[slot] = (y - py).round().clamp(-127.0, 127.0) as i8;
+        let sk_mut = &mut self.kin.slots[slot];
+        sk_mut.next_event = next_ev;
+        sk_mut.bob_x = (x - px).round().clamp(-127.0, 127.0) as i8;
+        sk_mut.bob_y = (y - py).round().clamp(-127.0, 127.0) as i8;
         self.set_activity(slot, ACT_WAITING);
         self.fish_event(slot, |e| {
             e.u8(F_CAST_OK).f32(x).f32(y).u8(zone).u8(frenzy as u8);
@@ -1256,7 +1500,7 @@ impl TickRunner<'_> {
 
     fn on_hook(&mut self, slot: usize) {
         let tick = self.ws.tick;
-        let pid = self.kin.player_ids[slot];
+        let pid = self.kin.slots[slot].player_id;
         let mut p = self.store.get_by_player_id(pid).unwrap();
         let Some(c) = p.cast.clone() else {
             return self.reject(slot, C_HOOK, R_BAD_STATE);
@@ -1287,7 +1531,7 @@ impl TickRunner<'_> {
                 cast.fight_start = tick;
                 self.store.update(p);
 
-                self.kin.next_events[slot] = tick + rules::FIGHT_TIMEOUT_S * TICK_HZ;
+                self.kin.slots[slot].next_event = tick + rules::FIGHT_TIMEOUT_S * TICK_HZ;
                 self.set_activity(slot, ACT_FIGHTING);
                 self.fish_event(slot, |e| {
                     e.u8(F_FIGHT)
@@ -1314,7 +1558,7 @@ impl TickRunner<'_> {
 
     fn on_fight_end(&mut self, slot: usize, toggles: &[u16]) {
         let tick = self.ws.tick;
-        let pid = self.kin.player_ids[slot];
+        let pid = self.kin.slots[slot].player_id;
         let mut p = self.store.get_by_player_id(pid).unwrap();
         let Some(c) = p.cast.clone() else {
             return self.reject(slot, C_FIGHT_END, R_BAD_STATE);
@@ -1372,8 +1616,10 @@ impl TickRunner<'_> {
             dex_reward = g.zones[sp.zone as usize].dex_reward * 100;
             p.cents += dex_reward;
         }
-        let st = &mut self.ws.stock[c.stock_cell as usize];
+        let st = &mut self.stock[c.stock_cell as usize];
         *st = (*st - rules::STOCK_PER_CATCH as f32).max(rules::STOCK_MIN as f32);
+        self.ws.stock_depleted = true;
+        self.stock_dirty = true;
 
         let mut flags = 0u8;
         if first {
@@ -1425,7 +1671,7 @@ impl TickRunner<'_> {
         if !self.at_town(slot) {
             return self.reject(slot, C_SELL, R_NOT_AT_TOWN);
         }
-        let pid = self.kin.player_ids[slot];
+        let pid = self.kin.slots[slot].player_id;
         let mut p = self.store.get_by_player_id(pid).unwrap();
         match Self::sell_all(&mut p) {
             None => self.reject(slot, C_SELL, R_EMPTY),
@@ -1441,7 +1687,7 @@ impl TickRunner<'_> {
     fn on_buy_boat(&mut self, slot: usize, level: u8) {
         let g = game();
         let at_town = self.at_town(slot);
-        let pid = self.kin.player_ids[slot];
+        let pid = self.kin.slots[slot].player_id;
         let mut p = self.store.get_by_player_id(pid).unwrap();
         let err = if level as usize >= g.boats.len() || level == 0 {
             Some(R_BAD_INPUT)
@@ -1461,7 +1707,7 @@ impl TickRunner<'_> {
         }
         p.cents -= g.boats[level as usize].price * 100;
         p.boat_level = level;
-        self.kin.boat_lvs[slot] = level;
+        self.kin.slots[slot].boat_lv = level;
         self.update_vessel(slot);
         self.send_wallet(slot, &p, W_BOAT, |e| {
             e.u8(level);
@@ -1477,7 +1723,7 @@ impl TickRunner<'_> {
         }
         let b = &g.boxes[tier as usize];
         let at_town = self.at_town(slot);
-        let pid = self.kin.player_ids[slot];
+        let pid = self.kin.slots[slot].player_id;
         let mut p = self.store.get_by_player_id(pid).unwrap();
         let t = tier as usize;
         let price = rules::box_price_cents(b, p.boxes_bought[t]);
@@ -1549,7 +1795,7 @@ impl TickRunner<'_> {
     }
 
     fn on_pick(&mut self, slot: usize, index: u8) {
-        let pid = self.kin.player_ids[slot];
+        let pid = self.kin.slots[slot].player_id;
         let mut p = self.store.get_by_player_id(pid).unwrap();
         let Some(pb) = p.pending_box.take() else {
             return self.reject(slot, C_PICK, R_BAD_STATE);
@@ -1575,7 +1821,7 @@ impl TickRunner<'_> {
         if t.is_empty() || t.len() > g.world.chat_max_bytes || t.chars().any(|c| c.is_control()) {
             return self.reject(slot, C_CHAT, R_BAD_INPUT);
         }
-        let pid = self.kin.player_ids[slot];
+        let pid = self.kin.slots[slot].player_id;
         let mut p = self.store.get_by_player_id(pid).unwrap();
         if t == "/cash" && self.ws.dev_cheats {
             p.cents += 1_000_000;
@@ -1598,85 +1844,76 @@ impl TickRunner<'_> {
     fn simulate(&mut self) {
         let g = game();
         let tick = self.ws.tick;
-        let n = self.kin.alive.len();
+        let map = self.map;
 
-        // 1. Hot movement loop (touches ONLY WorldKinematics arrays)
-        for slot in 0..n {
-            if self.kin.alive[slot] == 0 {
+        // 1. Hot movement loop (single contiguous cache-line scan of SlotKin)
+        for sk in self.kin.slots.iter_mut() {
+            if sk.alive == 0 || (sk.dx == 0.0 && sk.dy == 0.0) {
                 continue;
             }
-            let dx = self.kin.dxs[slot];
-            let dy = self.kin.dys[slot];
-            if dx == 0.0 && dy == 0.0 {
-                continue;
-            }
-            let (nx, ny) = step_terrain(
-                self.map,
-                self.kin.xs[slot],
-                self.kin.ys[slot],
-                dx,
-                dy,
-                self.kin.layers[slot],
-            );
-            self.kin.xs[slot] = nx;
-            self.kin.ys[slot] = ny;
+            let (nx, ny) = step_terrain(map, sk.x, sk.y, sk.dx, sk.dy, sk.layer);
+            sk.x = nx;
+            sk.y = ny;
         }
 
-        // 2. Fishing timers (only loads PlayerProfile for slots whose timer fires)
-        for slot in 0..n {
-            if self.kin.next_events[slot] > tick || self.kin.alive[slot] == 0 {
-                continue;
-            }
-            let pid = self.kin.player_ids[slot];
-            let Some(mut p) = self.store.get_by_player_id(pid) else {
-                self.kin.next_events[slot] = NONE;
-                continue;
-            };
-            let Some(c) = p.cast.as_mut() else {
-                self.kin.next_events[slot] = NONE;
-                continue;
-            };
-            match c.phase {
-                ACT_WAITING => {
-                    let nib_t = if c.nib_sent == 0 { c.nib0 } else { c.nib1 };
-                    if c.nib_sent < c.nib_count && nib_t <= tick && nib_t < c.bite_tick {
-                        c.nib_sent += 1;
-                        let next = if c.nib_sent < c.nib_count {
-                            let next_nib = if c.nib_sent == 0 { c.nib0 } else { c.nib1 };
-                            next_nib.min(c.bite_tick)
+        // 2. Fishing timers (skipped in O(1) when no one is casting)
+        if self.ws.active_casts > 0 {
+            let n = self.kin.slots.len();
+            for slot in 0..n {
+                let sk = self.kin.slots[slot];
+                if sk.next_event > tick || sk.alive == 0 {
+                    continue;
+                }
+                let Some(mut p) = self.store.get_by_player_id(sk.player_id) else {
+                    self.kin.slots[slot].next_event = NONE;
+                    continue;
+                };
+                let Some(c) = p.cast.as_mut() else {
+                    self.kin.slots[slot].next_event = NONE;
+                    continue;
+                };
+                match c.phase {
+                    ACT_WAITING => {
+                        let nib_t = if c.nib_sent == 0 { c.nib0 } else { c.nib1 };
+                        if c.nib_sent < c.nib_count && nib_t <= tick && nib_t < c.bite_tick {
+                            c.nib_sent += 1;
+                            let next = if c.nib_sent < c.nib_count {
+                                let next_nib = if c.nib_sent == 0 { c.nib0 } else { c.nib1 };
+                                next_nib.min(c.bite_tick)
+                            } else {
+                                c.bite_tick
+                            };
+                            self.kin.slots[slot].next_event = next.max(tick + 1);
+                            self.store.update(p);
+                            self.fish_event(slot, |e| {
+                                e.u8(F_NIBBLE);
+                            });
+                        } else if c.bite_tick <= tick {
+                            c.phase = ACT_BITING;
+                            let w = c.window_ms;
+                            c.hook_until = tick + (w + rules::HOOK_GRACE_MS).div_ceil(50);
+                            c.deadline = tick + (w + rules::BITE_TIMEOUT_EXTRA_MS).div_ceil(50);
+                            let next_ev = c.deadline + 1;
+                            self.kin.slots[slot].next_event = next_ev;
+                            self.store.update(p);
+                            self.set_activity(slot, ACT_BITING);
+                            self.fish_event(slot, |e| {
+                                e.u8(F_BITE).u16(w as u16);
+                            });
                         } else {
-                            c.bite_tick
-                        };
-                        self.kin.next_events[slot] = next.max(tick + 1);
-                        self.store.update(p);
-                        self.fish_event(slot, |e| {
-                            e.u8(F_NIBBLE);
-                        });
-                    } else if c.bite_tick <= tick {
-                        c.phase = ACT_BITING;
-                        let w = c.window_ms;
-                        c.hook_until = tick + (w + rules::HOOK_GRACE_MS).div_ceil(50);
-                        c.deadline = tick + (w + rules::BITE_TIMEOUT_EXTRA_MS).div_ceil(50);
-                        let next_ev = c.deadline + 1;
-                        self.kin.next_events[slot] = next_ev;
-                        self.store.update(p);
-                        self.set_activity(slot, ACT_BITING);
-                        self.fish_event(slot, |e| {
-                            e.u8(F_BITE).u16(w as u16);
-                        });
-                    } else {
-                        c.nib_sent = c.nib_count;
-                        self.kin.next_events[slot] = c.bite_tick;
+                            c.nib_sent = c.nib_count;
+                            self.kin.slots[slot].next_event = c.bite_tick;
+                            self.store.update(p);
+                        }
+                    }
+                    ACT_BITING => {
+                        self.escape(slot, &mut p, ESC_SPAT);
                         self.store.update(p);
                     }
-                }
-                ACT_BITING => {
-                    self.escape(slot, &mut p, ESC_SPAT);
-                    self.store.update(p);
-                }
-                _ => {
-                    self.escape(slot, &mut p, ESC_TIMEOUT);
-                    self.store.update(p);
+                    _ => {
+                        self.escape(slot, &mut p, ESC_TIMEOUT);
+                        self.store.update(p);
+                    }
                 }
             }
         }
@@ -1752,12 +1989,22 @@ impl TickRunner<'_> {
             }
         }
 
-        // 5. Stock regrowth, once a second
-        if tick % TICK_HZ == 0 {
-            for s in self.ws.stock.iter_mut() {
+        // 5. Stock regrowth, once a second (skipped in O(1) when all cells == 1.0)
+        if self.ws.stock_depleted && tick % TICK_HZ == 0 {
+            let mut still_depleted = false;
+            let mut changed = false;
+            for s in self.stock.iter_mut() {
                 if *s < 1.0 {
                     *s = (*s + rules::STOCK_REGROW_PER_S as f32).min(1.0);
+                    changed = true;
+                    if *s < 1.0 {
+                        still_depleted = true;
+                    }
                 }
+            }
+            self.ws.stock_depleted = still_depleted;
+            if changed {
+                self.stock_dirty = true;
             }
         }
 
@@ -1766,10 +2013,10 @@ impl TickRunner<'_> {
             self.ws.world_dirty = false;
             let mut dens = [0u8; DENSITY * DENSITY];
             let cs = WORLD / DENSITY as f32;
-            for slot in 0..n {
-                if self.kin.alive[slot] != 0 {
-                    let cx = ((self.kin.xs[slot] / cs) as usize).min(DENSITY - 1);
-                    let cy = ((self.kin.ys[slot] / cs) as usize).min(DENSITY - 1);
+            for sk in &self.kin.slots {
+                if sk.alive != 0 {
+                    let cx = ((sk.x / cs) as usize).min(DENSITY - 1);
+                    let cy = ((sk.y / cs) as usize).min(DENSITY - 1);
                     let d = &mut dens[cy * DENSITY + cx];
                     *d = d.saturating_add(1);
                 }
@@ -1866,7 +2113,8 @@ mod tests {
 
     struct Harness {
         ws: WorldState,
-        kin: WorldKinematics,
+        kin: KinState,
+        stock: Vec<f32>,
         map: TerrainMap,
         store: MemProfileStore,
     }
@@ -1875,10 +2123,11 @@ mod tests {
         fn new(seed: u64, dev_cheats: bool) -> Self {
             let map = terrain::tidepool_map();
             let ws = build_initialized_world(seed, 0, &map, dev_cheats);
-            let kin = default_world_kinematics();
+            let kin = KinState::default();
             Harness {
                 ws,
                 kin,
+                stock: vec![1.0; STOCK_LEN],
                 map,
                 store: MemProfileStore::default(),
             }
@@ -1889,7 +2138,14 @@ mod tests {
             for ev in evs {
                 encode_input(&mut buf, ev);
             }
-            execute_tick(&mut self.ws, &mut self.kin, &self.map, &mut self.store, &buf)
+            execute_tick(
+                &mut self.ws,
+                &mut self.kin,
+                &mut self.stock,
+                &self.map,
+                &mut self.store,
+                &buf,
+            )
         }
 
         fn join(&mut self, conn_id: u32, name: &str) -> (usize, u32, TickOutput) {
@@ -1899,13 +2155,13 @@ mod tests {
             ]);
             let slot = self
                 .kin
-                .conn_ids
+                .slots
                 .iter()
                 .enumerate()
-                .find(|&(i, &c)| self.kin.alive[i] != 0 && c == conn_id)
+                .find(|&(_, sk)| sk.alive != 0 && sk.conn_id == conn_id)
                 .map(|(i, _)| i)
                 .expect("player should be alive");
-            let pid = self.kin.player_ids[slot];
+            let pid = self.kin.slots[slot].player_id;
             (slot, pid, out)
         }
     }
@@ -1941,21 +2197,55 @@ mod tests {
     }
 
     #[test]
+    fn slot_kin_and_stock_blob_roundtrip() {
+        assert_eq!(SLOT_KIN_BYTES, 44);
+        let slots = vec![
+            SlotKin {
+                player_id: 1,
+                conn_id: 42,
+                x: 1234.5,
+                y: 5678.25,
+                dx: 0.6,
+                dy: -0.8,
+                move_seq: 99,
+                next_event: 500,
+                last_use_tick: 12,
+                alive: 1,
+                state: pack_state(terrain::VESSEL_SKIFF, ACT_WAITING),
+                layer: terrain::LAYER_SKIFF,
+                boat_lv: 1,
+                bob_x: -12,
+                bob_y: 34,
+                _pad0: 0,
+                _pad1: 0,
+            },
+            SlotKin::default(),
+        ];
+        let blob = pack_slots_blob(&slots);
+        assert_eq!(blob.len(), 2 * 44);
+        let back = unpack_slots_blob(&blob);
+        assert_eq!(back, slots);
+
+        let mut stock = vec![1.0f32; STOCK_LEN];
+        stock[123] = 0.75;
+        let sblob = pack_stock_blob(&stock);
+        assert_eq!(sblob.len(), STOCK_LEN * 4);
+        assert_eq!(unpack_stock_blob(&sblob), stock);
+    }
+
+    #[test]
     fn movement_clamping_and_terrain_sliding() {
         assert_eq!(core_game::step_pos(9998.0, 0.0, 1.0, 0.0), (10000.0, 0.0));
         assert_eq!(core_game::step_pos(2.0, 2.0, -1.0, -1.0), (0.0, 0.0));
 
-        // Blocked cell (4, 4) = [100, 125) x [100, 125) allows only layer 1 (water)
         let mut m = TerrainMap::open();
         m.set(4, 4, 2);
         assert_eq!(step_terrain(&m, 97.0, 110.0, 1.0, 0.0, 0), (97.0, 110.0));
-        // Diagonal slides along x if (4, 3) is open
         let (dx, dy) = unit_dir(1.0, 1.0);
         assert_eq!(
             step_terrain(&m, 98.0, 98.0, dx, dy, 0),
             (98.0 + dx * 5.0, 98.0)
         );
-        // Block (4, 3) too -> slides along y
         m.set(4, 3, 2);
         assert_eq!(
             step_terrain(&m, 98.0, 98.0, dx, dy, 0),
@@ -1980,11 +2270,9 @@ mod tests {
         let mut h = Harness::new(1, false);
         let (slot, _pid, _) = h.join(10, "tester");
 
-        // On land (cell mask 0x1): requesting locked layer 2 must return REJECT 16 (NOT 17)
-        // because map.allowed_at is checked FIRST!
         let (bx, by) = terrain::building_pos(0);
-        h.kin.xs[slot] = bx as f32;
-        h.kin.ys[slot] = by as f32;
+        h.kin.slots[slot].x = bx as f32;
+        h.kin.slots[slot].y = by as f32;
         let out = h.step(&[InputEvent::Layer {
             conn_id: 10,
             seq: 1,
@@ -1995,10 +2283,9 @@ mod tests {
             && op == S_REJECT
             && p == &[C_LAYER, R_LAYER]));
 
-        // On dock (cell mask 0xF): requesting locked layer 2 must return REJECT 17
         let (x0, x1, y0, y1) = terrain::dock_rect(0);
-        h.kin.xs[slot] = ((x0 + x1) * 0.5) as f32;
-        h.kin.ys[slot] = ((y0 + y1) * 0.5) as f32;
+        h.kin.slots[slot].x = ((x0 + x1) * 0.5) as f32;
+        h.kin.slots[slot].y = ((y0 + y1) * 0.5) as f32;
         let out = h.step(&[InputEvent::Layer {
             conn_id: 10,
             seq: 2,
@@ -2009,14 +2296,13 @@ mod tests {
             && op == S_REJECT
             && p == &[C_LAYER, R_LAYER_LOCKED]));
 
-        // On dock: requesting free layer 1 (skiff) succeeds and sets vessel bits to 3 (VESSEL_SKIFF)
         let _out = h.step(&[InputEvent::Layer {
             conn_id: 10,
             seq: 3,
             layer: terrain::LAYER_SKIFF,
         }]);
-        assert_eq!(h.kin.layers[slot], terrain::LAYER_SKIFF);
-        assert_eq!(state_vessel(h.kin.states[slot]), terrain::VESSEL_SKIFF);
+        assert_eq!(h.kin.slots[slot].layer, terrain::LAYER_SKIFF);
+        assert_eq!(state_vessel(h.kin.slots[slot].state), terrain::VESSEL_SKIFF);
     }
 
     #[test]
@@ -2024,7 +2310,6 @@ mod tests {
         let mut h = Harness::new(42, true);
         let (slot, pid, _) = h.join(1, "crabber");
 
-        // First USE succeeds
         let out = h.step(&[InputEvent::Use { conn_id: 1, seq: 7 }]);
         let frames = parse_unicast_frames(&out.unicast);
         let res = frames
@@ -2040,18 +2325,15 @@ mod tests {
         assert_eq!(p.use_total, balance);
         assert_eq!(p.cents, balance);
 
-        // Immediate second USE within 20 ticks -> REJECT(0x03, 15)
         let out2 = h.step(&[InputEvent::Use { conn_id: 1, seq: 8 }]);
         let frames2 = parse_unicast_frames(&out2.unicast);
         assert!(frames2.iter().any(|&(s, op, ref p)| s == slot as u32
             && op == S_REJECT
             && p == &[C_USE, R_TOO_SOON]));
 
-        // Advance to cooldown boundary (20 ticks after tick 1 -> tick 21)
         while h.ws.tick < 21 {
             h.step(&[]);
         }
-        // Spend all cents (simulate buying something) -> use_total stays intact!
         let mut p = h.store.get_by_player_id(pid).unwrap();
         let prev_use_total = p.use_total;
         p.cents = 0;
@@ -2073,7 +2355,6 @@ mod tests {
         assert_eq!(p3.cents, rew3);
         assert_eq!(p3.use_total, out3_bal);
 
-        // Statistical check of USE odds over 20,000 draws (within 5 sigma)
         let c = core_cfg();
         let mut rng = SplitMix64(123456789);
         let n = 20_000usize;
@@ -2108,7 +2389,6 @@ mod tests {
         assert_eq!(h.ws.hotspot_y, expected.y);
         assert_eq!(h.ws.tick, 0);
 
-        // Fast-forward tick to 1199, step 1199 -> no jump yet
         h.ws.tick = 1199;
         let out_1199 = h.step(&[]);
         assert_eq!(out_1199.tick, 1199);
@@ -2117,7 +2397,6 @@ mod tests {
             .iter()
             .any(|(op, _)| *op == S_HOTSPOT));
 
-        // Tick 1200 -> jump to period 1!
         let out_1200 = h.step(&[]);
         assert_eq!(out_1200.tick, 1200);
         assert_eq!(h.ws.tick, 1201);
@@ -2127,17 +2406,18 @@ mod tests {
         assert_eq!(h.ws.hotspot_y, expected.y);
         let bframes = parse_broadcast_frames(&out_1200.broadcast);
         assert!(bframes.iter().any(|(op, _)| *op == S_HOTSPOT));
-        assert!(bframes.iter().any(|(op, p)| *op == S_FEED && p[0] == FEED_FRENZY));
+        assert!(bframes
+            .iter()
+            .any(|(op, p)| *op == S_FEED && p[0] == FEED_FRENZY));
     }
 
     #[test]
     fn fight_sim_deterministic_replay_and_winning_bot() {
         let g = game();
-        let sp = &g.species[0]; // Sheepshead (steady, diff 15)
+        let sp = &g.species[0];
         let params = rules::fight_params(sp, 0.15, 0.0, 0.0, 0.0);
         let seed = 0x1234_5678u32;
 
-        // Drive FightSim with a simple tracking controller to generate valid toggles
         let mut sim = sim::FightSim::new(seed, params);
         let mut pressed = false;
         let mut toggles = Vec::new();
@@ -2168,13 +2448,11 @@ mod tests {
         assert_eq!(h.ws.tick, 1);
         assert_eq!(h.store.get_by_player_id(pid).unwrap().name, "Captain_1");
 
-        // Place player on the beach just inland of coast at y = 500 (town 0)
         let (bx, by) = terrain::building_pos(0);
         let coast = terrain::coast_x(by);
-        h.kin.xs[slot] = (coast - 10.0) as f32;
-        h.kin.ys[slot] = by as f32;
+        h.kin.slots[slot].x = (coast - 10.0) as f32;
+        h.kin.slots[slot].y = by as f32;
 
-        // Cast into shore water (+40 units east of coast, open water, within 80u)
         let cast_x = (coast + 40.0) as f32;
         let cast_y = by as f32;
         let out = h.step(&[InputEvent::Cast {
@@ -2186,10 +2464,10 @@ mod tests {
         assert!(frames
             .iter()
             .any(|&(s, op, ref p)| s == slot as u32 && op == S_FISH && p[0] == F_CAST_OK));
-        assert_eq!(state_act(h.kin.states[slot]), ACT_WAITING);
-        assert_ne!((h.kin.bob_xs[slot], h.kin.bob_ys[slot]), (0, 0));
+        assert_eq!(state_act(h.kin.slots[slot].state), ACT_WAITING);
+        assert_eq!(h.ws.active_casts, 1);
+        assert_ne!((h.kin.slots[slot].bob_x, h.kin.slots[slot].bob_y), (0, 0));
 
-        // Step until F_BITE arrives
         let mut got_bite = false;
         for _ in 0..400 {
             let out = h.step(&[]);
@@ -2203,9 +2481,8 @@ mod tests {
             }
         }
         assert!(got_bite, "should receive F_BITE");
-        assert_eq!(state_act(h.kin.states[slot]), ACT_BITING);
+        assert_eq!(state_act(h.kin.slots[slot].state), ACT_BITING);
 
-        // Hook the fish -> F_FIGHT
         let out = h.step(&[InputEvent::Hook { conn_id: 42 }]);
         let frames = parse_unicast_frames(&out.unicast);
         let fight_frame = frames
@@ -2225,7 +2502,6 @@ mod tests {
             max_ticks: fr.u16().unwrap(),
         };
 
-        // Generate winning toggles
         let mut fsim = sim::FightSim::new(seed, fp);
         let mut pressed = false;
         let mut toggles = Vec::new();
@@ -2242,7 +2518,6 @@ mod tests {
                 break;
             }
         }
-        // Advance world ticks to match fight duration (60Hz -> 20Hz = /3)
         let wait_ticks = sim_ticks.div_ceil(3);
         for _ in 0..wait_ticks {
             h.step(&[]);
@@ -2256,12 +2531,13 @@ mod tests {
         assert!(frames
             .iter()
             .any(|&(s, op, ref p)| s == slot as u32 && op == S_FISH && p[0] == F_CAUGHT));
-        assert_eq!(state_act(h.kin.states[slot]), ACT_IDLE);
-        assert_eq!((h.kin.bob_xs[slot], h.kin.bob_ys[slot]), (0, 0));
+        assert_eq!(state_act(h.kin.slots[slot].state), ACT_IDLE);
+        assert_eq!(h.ws.active_casts, 0);
+        assert!(h.ws.stock_depleted);
+        assert_eq!((h.kin.slots[slot].bob_x, h.kin.slots[slot].bob_y), (0, 0));
 
-        // Move to town building and use /cash dev cheat, then buy bay boat, open tackle box, pick card
-        h.kin.xs[slot] = bx as f32;
-        h.kin.ys[slot] = by as f32;
+        h.kin.slots[slot].x = bx as f32;
+        h.kin.slots[slot].y = by as f32;
         let out_cheat = h.step(&[InputEvent::Chat {
             conn_id: 42,
             text: "/cash",
@@ -2269,26 +2545,25 @@ mod tests {
         assert!(out_cheat.chats.is_empty(), "/cash must never broadcast");
         assert!(h.store.get_by_player_id(pid).unwrap().cents >= 1_000_000);
 
-        // If fish was keepable, sell it
         if !h.store.get_by_player_id(pid).unwrap().cooler.is_empty() {
             let out_sell = h.step(&[InputEvent::Sell { conn_id: 42 }]);
             let frames = parse_unicast_frames(&out_sell.unicast);
-            assert!(frames.iter().any(|&(s, op, _)| s == slot as u32 && op == S_WALLET));
+            assert!(frames
+                .iter()
+                .any(|&(s, op, _)| s == slot as u32 && op == S_WALLET));
             assert!(h.store.get_by_player_id(pid).unwrap().cooler.is_empty());
         }
 
-        // Buy bay boat (level 1)
         let out_boat = h.step(&[InputEvent::BuyBoat {
             conn_id: 42,
             level: 1,
         }]);
         assert_eq!(h.store.get_by_player_id(pid).unwrap().boat_level, 1);
-        assert_eq!(h.kin.boat_lvs[slot], 1);
+        assert_eq!(h.kin.slots[slot].boat_lv, 1);
         assert!(parse_broadcast_frames(&out_boat.broadcast)
             .iter()
             .any(|(op, p)| *op == S_FEED && p[0] == FEED_BOAT));
 
-        // Open tackle box tier 0 & pick card 0
         let _out_box = h.step(&[InputEvent::OpenBox {
             conn_id: 42,
             tier: 0,
@@ -2302,7 +2577,6 @@ mod tests {
         assert!(p_after.pending_box.is_none());
         assert!(p_after.stats.iter().any(|&v| v > 0.0));
 
-        // Chat + rate limiting
         let out_chat1 = h.step(&[InputEvent::Chat {
             conn_id: 42,
             text: "hello tidepool",
@@ -2324,7 +2598,6 @@ mod tests {
         let mut h = Harness::new(1, false);
         let (slot, pid, out) = h.join(77, "bob");
 
-        // Snapshot header: u32 max_slots, u32 alive_count, then 1 x 28 bytes
         assert_eq!(out.snapshot.len(), 8 + SNAPSHOT_RECORD_BYTES);
         let mut r = Rd::new(&out.snapshot);
         assert_eq!(r.u32().unwrap(), 1);
@@ -2334,14 +2607,13 @@ mod tests {
         assert_eq!(r.u32().unwrap(), 77);
         let _x = r.f32().unwrap();
         let _y = r.f32().unwrap();
-        assert_eq!(r.u32().unwrap(), 0); // move_seq
+        assert_eq!(r.u32().unwrap(), 0);
         assert_eq!(r.u8().unwrap(), pack_state(terrain::VESSEL_FOOT, ACT_IDLE));
         assert_eq!(r.u8().unwrap(), terrain::LAYER_FOOT);
         assert_eq!(r.i8().unwrap(), 0);
         assert_eq!(r.i8().unwrap(), 0);
         assert!(r.done());
 
-        // Joins record: u32 slot, u32 player_id, u32 conn_id, str name
         let mut jr = Rd::new(&out.joins);
         assert_eq!(jr.u32().unwrap(), slot as u32);
         assert_eq!(jr.u32().unwrap(), pid);
@@ -2349,22 +2621,52 @@ mod tests {
         assert_eq!(jr.str().unwrap(), "bob");
         assert!(jr.done());
 
-        // Input encode/decode round-trip for all 14 tags
         let all = vec![
             InputEvent::Open { conn_id: 1 },
             InputEvent::Close { conn_id: 2 },
-            InputEvent::Hello { conn_id: 3, name: "alice" },
-            InputEvent::Move { conn_id: 4, seq: 9, dx: 1.0, dy: -0.5 },
+            InputEvent::Hello {
+                conn_id: 3,
+                name: "alice",
+            },
+            InputEvent::Move {
+                conn_id: 4,
+                seq: 9,
+                dx: 1.0,
+                dy: -0.5,
+            },
             InputEvent::Use { conn_id: 5, seq: 10 },
-            InputEvent::Layer { conn_id: 6, seq: 11, layer: 1 },
-            InputEvent::Cast { conn_id: 7, x: 1200.5, y: 500.25 },
+            InputEvent::Layer {
+                conn_id: 6,
+                seq: 11,
+                layer: 1,
+            },
+            InputEvent::Cast {
+                conn_id: 7,
+                x: 1200.5,
+                y: 500.25,
+            },
             InputEvent::Hook { conn_id: 8 },
-            InputEvent::FightEnd { conn_id: 9, toggles: vec![10, 42, 100] },
+            InputEvent::FightEnd {
+                conn_id: 9,
+                toggles: vec![10, 42, 100],
+            },
             InputEvent::Sell { conn_id: 10 },
-            InputEvent::BuyBoat { conn_id: 11, level: 1 },
-            InputEvent::OpenBox { conn_id: 12, tier: 2 },
-            InputEvent::Pick { conn_id: 13, index: 1 },
-            InputEvent::Chat { conn_id: 14, text: "hi!" },
+            InputEvent::BuyBoat {
+                conn_id: 11,
+                level: 1,
+            },
+            InputEvent::OpenBox {
+                conn_id: 12,
+                tier: 2,
+            },
+            InputEvent::Pick {
+                conn_id: 13,
+                index: 1,
+            },
+            InputEvent::Chat {
+                conn_id: 14,
+                text: "hi!",
+            },
         ];
         let mut enc = Vec::new();
         for ev in &all {
@@ -2378,7 +2680,6 @@ mod tests {
     #[test]
     fn protocol_error_before_hello_and_pending_timeout_kill() {
         let mut h = Harness::new(1, false);
-        // Move before HELLO -> kills conn_id
         let out = h.step(&[
             InputEvent::Open { conn_id: 50 },
             InputEvent::Move {
@@ -2390,7 +2691,6 @@ mod tests {
         ]);
         assert_eq!(out.kills, vec![50]);
 
-        // Open without HELLO -> killed after 100 ticks (5s)
         h.step(&[InputEvent::Open { conn_id: 51 }]);
         let mut killed = false;
         for _ in 0..120 {
@@ -2408,16 +2708,15 @@ mod tests {
         let mut h = Harness::new(7, false);
         let (slot, pid, _) = h.join(20, "dock_angler");
 
-        // Place on dock 0, launch into skiff, put a fish in cooler, then land on foot -> auto-sells (W_SOLD)
         let (x0, x1, y0, y1) = terrain::dock_rect(0);
-        h.kin.xs[slot] = ((x0 + x1) * 0.5) as f32;
-        h.kin.ys[slot] = ((y0 + y1) * 0.5) as f32;
+        h.kin.slots[slot].x = ((x0 + x1) * 0.5) as f32;
+        h.kin.slots[slot].y = ((y0 + y1) * 0.5) as f32;
         h.step(&[InputEvent::Layer {
             conn_id: 20,
             seq: 1,
             layer: terrain::LAYER_SKIFF,
         }]);
-        assert_eq!(h.kin.layers[slot], terrain::LAYER_SKIFF);
+        assert_eq!(h.kin.slots[slot].layer, terrain::LAYER_SKIFF);
 
         let mut p = h.store.get_by_player_id(pid).unwrap();
         p.cooler.push(CoolerFish {
@@ -2432,34 +2731,31 @@ mod tests {
             seq: 2,
             layer: terrain::LAYER_FOOT,
         }]);
-        assert_eq!(h.kin.layers[slot], terrain::LAYER_FOOT);
+        assert_eq!(h.kin.slots[slot].layer, terrain::LAYER_FOOT);
         let p_after = h.store.get_by_player_id(pid).unwrap();
         assert!(p_after.cooler.is_empty());
         assert_eq!(p_after.cents, 500);
-        // Check W_SOLD emitted in S_WALLET
         let frames = parse_unicast_frames(&out_land.unicast);
         let wallet = frames
             .iter()
             .find(|&&(s, op, _)| s == slot as u32 && op == S_WALLET)
             .expect("S_WALLET expected on dock landing");
-        // Last 11 bytes of W_SOLD wallet payload: u8 kind (1), u16 n (1), u64 total (500)
         let tail = &wallet.2[wallet.2.len() - 11..];
         let mut wr = Rd::new(tail);
         assert_eq!(wr.u8().unwrap(), W_SOLD);
         assert_eq!(wr.u16().unwrap(), 1);
         assert_eq!(wr.u64().unwrap(), 500);
 
-        // Pre-bite escape (moving while ACT_WAITING) -> reveals (0xFFFF, 0xFF)
         let (_, by) = terrain::building_pos(0);
         let coast = terrain::coast_x(by);
-        h.kin.xs[slot] = (coast - 10.0) as f32;
-        h.kin.ys[slot] = by as f32;
+        h.kin.slots[slot].x = (coast - 10.0) as f32;
+        h.kin.slots[slot].y = by as f32;
         h.step(&[InputEvent::Cast {
             conn_id: 20,
             x: (coast + 40.0) as f32,
             y: by as f32,
         }]);
-        assert_eq!(state_act(h.kin.states[slot]), ACT_WAITING);
+        assert_eq!(state_act(h.kin.slots[slot].state), ACT_WAITING);
         let out_esc_pre = h.step(&[InputEvent::Move {
             conn_id: 20,
             seq: 10,
@@ -2476,15 +2772,14 @@ mod tests {
         assert_eq!(er.u16().unwrap(), 0xFFFF);
         assert_eq!(er.u8().unwrap(), 0xFF);
 
-        // Stop moving, cast again, wait for ACT_BITING, then move -> reveals actual species != 0xFFFF
         h.step(&[InputEvent::Move {
             conn_id: 20,
             seq: 11,
             dx: 0.0,
             dy: 0.0,
         }]);
-        h.kin.xs[slot] = (coast - 10.0) as f32;
-        h.kin.ys[slot] = by as f32;
+        h.kin.slots[slot].x = (coast - 10.0) as f32;
+        h.kin.slots[slot].y = by as f32;
         h.step(&[InputEvent::Cast {
             conn_id: 20,
             x: (coast + 40.0) as f32,
@@ -2492,11 +2787,11 @@ mod tests {
         }]);
         for _ in 0..400 {
             h.step(&[]);
-            if state_act(h.kin.states[slot]) == ACT_BITING {
+            if state_act(h.kin.slots[slot].state) == ACT_BITING {
                 break;
             }
         }
-        assert_eq!(state_act(h.kin.states[slot]), ACT_BITING);
+        assert_eq!(state_act(h.kin.slots[slot].state), ACT_BITING);
         let out_esc_post = h.step(&[InputEvent::Move {
             conn_id: 20,
             seq: 12,
@@ -2518,31 +2813,74 @@ mod tests {
     fn world_minimap_density_and_zone_frenzies() {
         let mut h = Harness::new(13, false);
         let (_slot, _pid, out0) = h.join(30, "scout");
-        // Tick 0 has world_dirty == true -> S_WORLD broadcast with 1 frenzy (Big Frenzy) + 1024 density bytes
         let bframes = parse_broadcast_frames(&out0.broadcast);
         let world_f = bframes
             .iter()
             .find(|(op, _)| *op == S_WORLD)
             .expect("S_WORLD expected on tick 0");
         let mut wr = Rd::new(&world_f.1);
-        assert_eq!(wr.u32().unwrap(), 0); // tick
+        assert_eq!(wr.u32().unwrap(), 0);
         let n_fr = wr.u8().unwrap();
         assert_eq!(n_fr, 1);
-        assert_eq!(wr.u8().unwrap(), 0); // zone 0 = big frenzy
+        assert_eq!(wr.u8().unwrap(), 0);
         let _fx = wr.f32().unwrap();
         let _fy = wr.f32().unwrap();
         let _fr = wr.f32().unwrap();
-        assert_eq!(wr.u32().unwrap(), 1200); // endTick
+        assert_eq!(wr.u32().unwrap(), 1200);
         let dens = wr.take(1024).unwrap();
         assert_eq!(dens.iter().map(|&b| b as u32).sum::<u32>(), 1);
         assert!(wr.done());
 
-        // Trigger zone 1 frenzy by jumping to zf0_next
         h.ws.tick = h.ws.zf0_next;
         let out_zf = h.step(&[]);
         assert!(h.ws.zf0_active);
         let bframes2 = parse_broadcast_frames(&out_zf.broadcast);
-        assert!(bframes2.iter().any(|(op, p)| *op == S_FEED && p[0] == FEED_FRENZY));
+        assert!(bframes2
+            .iter()
+            .any(|(op, p)| *op == S_FEED && p[0] == FEED_FRENZY));
         assert!(bframes2.iter().any(|(op, _)| *op == S_WORLD));
+    }
+
+    #[test]
+    fn bench_10k_moving_players_native() {
+        let mut h = Harness::new(1, false);
+        let mut join_evs = Vec::with_capacity(20_000);
+        for i in 1..=10_000u32 {
+            join_evs.push(InputEvent::Open { conn_id: i });
+            join_evs.push(InputEvent::Hello {
+                conn_id: i,
+                name: "bot",
+            });
+        }
+        h.step(&join_evs);
+        assert_eq!(h.ws.online, 10_000);
+
+        let mut move_evs = Vec::with_capacity(10_000);
+        for i in 1..=10_000u32 {
+            move_evs.push(InputEvent::Move {
+                conn_id: i,
+                seq: 1,
+                dx: 0.0,
+                dy: 1.0,
+            });
+        }
+        let mut move_buf = Vec::new();
+        for ev in &move_evs {
+            encode_input(&mut move_buf, ev);
+        }
+        let t0 = std::time::Instant::now();
+        let out = execute_tick(
+            &mut h.ws,
+            &mut h.kin,
+            &mut h.stock,
+            &h.map,
+            &mut h.store,
+            &move_buf,
+        );
+        let dt = t0.elapsed();
+        assert_eq!(out.online, 10_000);
+        assert_eq!(out.snapshot.len(), 8 + 10_000 * SNAPSHOT_RECORD_BYTES);
+        let _blob = pack_slots_blob(&h.kin.slots);
+        eprintln!("10k moving players execute_tick (debug): {:?}", dt);
     }
 }
